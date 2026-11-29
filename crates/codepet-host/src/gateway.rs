@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 const EVENT_CURSOR_PREFIX: &str = "event-";
 const TURN_SEND_CACHE_CAPACITY: usize = 1_024;
@@ -86,184 +86,9 @@ impl TurnSendCache {
     }
 }
 
-struct GatewayEventState {
-    sequence: u64,
-    events: VecDeque<Arc<gateway::ProtocolEvent>>,
-}
-
-struct GatewayEventBus {
-    capacity: usize,
-    state: Mutex<GatewayEventState>,
-    sender: broadcast::Sender<Arc<gateway::ProtocolEvent>>,
-}
-
-impl GatewayEventBus {
-    fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
-        let (sender, _) = broadcast::channel(capacity);
-        Self {
-            capacity,
-            state: Mutex::new(GatewayEventState {
-                sequence: 0,
-                events: VecDeque::with_capacity(capacity),
-            }),
-            sender,
-        }
-    }
-
-    fn current_cursor(&self) -> gateway::EventCursor {
-        self.state
-            .lock()
-            .map(|state| event_cursor(state.sequence))
-            .unwrap_or_else(|_| event_cursor(0))
-    }
-
-    fn publish(
-        &self,
-        mut event: gateway::ProtocolEvent,
-    ) -> Result<gateway::ProtocolEvent, gateway::ProtocolError> {
-        let (assigned, evicted) = {
-            let mut state = self.state.lock().map_err(|_| gateway_state_error())?;
-            let sequence = state
-                .sequence
-                .checked_add(1)
-                .ok_or_else(|| gateway::ProtocolError {
-                    code: "gateway_event_cursor_exhausted".to_string(),
-                    message: "Gateway event cursor is exhausted".to_string(),
-                    retryable: false,
-                    details: None,
-                })?;
-            set_event_cursor(&mut event, event_cursor(sequence));
-            state.sequence = sequence;
-            let assigned = Arc::new(event);
-            state.events.push_back(assigned.clone());
-            let evicted = if state.events.len() > self.capacity {
-                state.events.pop_front()
-            } else {
-                None
-            };
-            // Cursor assignment, replay insertion and broadcast order are one short commit.
-            let _ = self.sender.send(assigned.clone());
-            (assigned, evicted)
-        };
-        drop(evicted); // Heavy payload destruction is outside the shared cursor lock.
-        Ok((*assigned).clone())
-    }
-
-    fn replay(
-        &self,
-        after_cursor: Option<&str>,
-    ) -> Result<Vec<gateway::ProtocolEvent>, gateway::ProtocolError> {
-        Ok(self
-            .replay_shared(after_cursor)?
-            .into_iter()
-            .map(|event| (*event).clone())
-            .collect())
-    }
-    fn replay_shared(
-        &self,
-        after_cursor: Option<&str>,
-    ) -> Result<Vec<Arc<gateway::ProtocolEvent>>, gateway::ProtocolError> {
-        let state = self.state.lock().map_err(|_| gateway_state_error())?;
-        let after_sequence = after_cursor.map(event_cursor_sequence).transpose()?;
-        if let Some(after_sequence) = after_sequence {
-            if after_sequence > state.sequence {
-                return Err(cursor_error(
-                    "invalid_event_cursor",
-                    "requested event cursor is ahead of the Gateway",
-                    after_sequence,
-                    state.sequence,
-                ));
-            }
-            if let Some(oldest) = state
-                .events
-                .front()
-                .map(|event| protocol_event_sequence(event))
-                .transpose()?
-            {
-                if after_sequence.saturating_add(1) < oldest {
-                    return Err(cursor_error(
-                        "event_replay_unavailable",
-                        "requested events are outside the in-memory replay window",
-                        after_sequence,
-                        state.sequence,
-                    ));
-                }
-            }
-        }
-        Ok(state
-            .events
-            .iter()
-            .filter(|event| {
-                after_sequence.map_or(true, |after| {
-                    protocol_event_sequence(event)
-                        .map(|sequence| sequence > after)
-                        .unwrap_or(false)
-                })
-            })
-            .cloned()
-            .collect())
-    }
-
-    fn subscribe(
-        &self,
-        after_cursor: Option<&str>,
-    ) -> Result<GatewayEventSubscription, gateway::ProtocolError> {
-        let receiver = self.sender.subscribe();
-        let replay = self.replay_shared(after_cursor)?;
-        Ok(GatewayEventSubscription {
-            replay: replay.into(),
-            local: false,
-            receiver,
-            last_sequence: after_cursor
-                .map(event_cursor_sequence)
-                .transpose()?
-                .unwrap_or(0),
-        })
-    }
-}
-
-pub struct GatewayEventSubscription {
-    local: bool,
-    replay: VecDeque<Arc<gateway::ProtocolEvent>>,
-    receiver: broadcast::Receiver<Arc<gateway::ProtocolEvent>>,
-    last_sequence: u64,
-}
-
-impl GatewayEventSubscription {
-    pub async fn next_event(&mut self) -> Result<gateway::ProtocolEvent, gateway::ProtocolError> {
-        loop {
-            let event = match self.replay.pop_front() {
-                Some(event) => event,
-                None => match self.receiver.recv().await {
-                    Ok(event) => event,
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        return Err(gateway::ProtocolError {
-                            code: "gateway_event_subscription_lagged".to_string(),
-                            message: format!("Gateway event subscriber skipped {skipped} messages"),
-                            retryable: true,
-                            details: None,
-                        });
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return Err(gateway::ProtocolError {
-                            code: "gateway_event_subscription_closed".to_string(),
-                            message: "Gateway event subscription is closed".to_string(),
-                            retryable: true,
-                            details: None,
-                        });
-                    }
-                },
-            };
-            let sequence = protocol_event_sequence(&event)?;
-            if sequence > self.last_sequence {
-                self.last_sequence = sequence;
-                if !self.local && matches!(event.as_ref(),gateway::ProtocolEvent::NoticeChanged{..}) {continue;}
-                return Ok((*event).clone());
-            }
-        }
-    }
-}
+mod event_bus;
+use event_bus::GatewayEventBus;
+pub use event_bus::GatewayEventSubscription;
 
 pub struct ProviderGatewayService {
     terminals: crate::terminal::TerminalManager,
@@ -374,8 +199,14 @@ impl ProviderGatewayService {
         self.remote_host_identity.as_ref()
     }
 
+    /// Latest cursor observable in the public Gateway subscription.
     pub fn current_event_cursor(&self) -> gateway::EventCursor {
         self.events.current_cursor()
+    }
+
+    /// Trusted-local subscriptions also observe local-only notifications.
+    pub fn current_local_event_cursor(&self) -> gateway::EventCursor {
+        self.events.current_local_cursor()
     }
 
     fn observe_conversation_summary(&self, conversation: &gateway::Conversation) -> Result<(), gateway::ProtocolError> {
@@ -464,7 +295,7 @@ impl ProviderGatewayService {
         &self,
         after_cursor: Option<&str>,
     ) -> Result<Vec<gateway::ProtocolEvent>, gateway::ProtocolError> {
-        self.events.replay(after_cursor).map(|events|events.into_iter().filter(|event|!matches!(event,gateway::ProtocolEvent::NoticeChanged{..})).collect())
+        self.events.replay(after_cursor)
     }
 
     pub fn subscribe_events(
@@ -473,7 +304,12 @@ impl ProviderGatewayService {
     ) -> Result<GatewayEventSubscription, gateway::ProtocolError> {
         self.events.subscribe(after_cursor)
     }
-    pub fn subscribe_local_events(&self,after_cursor:Option<&str>)->Result<GatewayEventSubscription,gateway::ProtocolError>{let mut stream=self.events.subscribe(after_cursor)?;stream.local=true;Ok(stream)}
+    pub fn subscribe_local_events(
+        &self,
+        after_cursor: Option<&str>,
+    ) -> Result<GatewayEventSubscription, gateway::ProtocolError> {
+        self.events.subscribe_local(after_cursor)
+    }
 
 
     /// Dispatch from the trusted in-process desktop channel. Presence is scoped

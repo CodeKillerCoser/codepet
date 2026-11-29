@@ -18,6 +18,8 @@ Remote 的 DeviceSession、Provider 描述与列表初始加载、分页、Provi
 
 读取设置有限预算；写入不因恢复自动重发。请求同时绑定设备 runtime generation、Provider epoch 和查询范围；重启、能力变化、离线及卸载重装使旧请求失效。旧 finally 不能清除新门，错误不跨 tab。独立请求的快照/事件仍需游标围栏，不能为了后台加载丢失事件或让旧快照覆盖新事件。
 
+快照游标必须来自同一可见事件范围：仅本机通知不得推进远程围栏、占用远程回放或挤满远程订阅队列。本地消费者使用本地游标。客户端收到响应不等于已收到对应边界事件；在有限预算内等待精确 opaque 游标，再安装快照并重放后缀。未知事件可跳过业务处理，但必须保留其游标边界。等待结束后重新校验 generation/epoch，关闭、断流和超时明确失败，不靠固定 sleep 或解析游标猜顺序。见 [快照衔接修复](../40-runbooks/remote-snapshot-event-fence.md)。
+
 ## 来源
 
 2026-11-27 实体手机日志中 project.list 远端错误传播至 DeviceSession._connect，用户要求拆分连接与业务并加强 Provider 隔离。证据和实现见 [排查与修复](../40-runbooks/remote-provider-business-failure-isolation.md)。

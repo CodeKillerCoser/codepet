@@ -790,7 +790,7 @@ pub fn start_runtime_gateway_event_bridge<R: Runtime>(
     if let Some(host) = app.try_state::<ProviderHostState>() {
         let host = host.inner().clone();
         if let Some(gateway) = host.gateway.as_ref() {
-            if let Ok(mut events) = gateway.subscribe_local_events(Some(&gateway.current_event_cursor())) {
+            if let Ok(mut events) = gateway.subscribe_local_events(Some(&gateway.current_local_event_cursor())) {
                 let event_app = app.clone();
                 tauri::async_runtime::spawn(async move {
                     while let Ok(event) = events.next_event().await {
