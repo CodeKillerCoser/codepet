@@ -133,7 +133,7 @@ async fn run_mux(
                 match message {
                     ProviderWireMessage::Event(event)=>{
                         if !shared.is_shutting_down() {
-                            shared.send_inbound(ProviderWireMessage::Event(event), _budget)?;
+                            shared.send_inbound(ProviderWireMessage::Event(event), _budget).await?;
                             tokio::select! {
                                 result=shared.wait_inbound_consumed()=>result?,
                                 result=&mut driver=>return result.map_err(|e|protocol_error("provider_mux_driver_failed",e.to_string(),true))?,
@@ -143,7 +143,7 @@ async fn run_mux(
                     },
                     ProviderWireMessage::Request(request)=>{
                         let (reply, response)=oneshot::channel();
-                        shared.send_request(ProviderWireMessage::Request(request),_budget,reply)?;
+                        shared.send_request(ProviderWireMessage::Request(request),_budget,reply).await?;
                         let lifetime=peer.stream_timeout();
                         tokio::spawn(async move {
                             if let Ok(Ok(response))=tokio::time::timeout(lifetime,response).await { let _=stream.respond(ProviderWireMessage::Response(response)).await; }
@@ -185,7 +185,7 @@ async fn run_serial(
                     match message {
                         ProviderWireMessage::Event(event)=>{
                             if !shared.is_shutting_down() {
-                                shared.send_inbound(ProviderWireMessage::Event(event), _budget)?;
+                                shared.send_inbound(ProviderWireMessage::Event(event), _budget).await?;
                                 tokio::select! {
                                     result=shared.wait_inbound_consumed()=>result?,
                                     result=&mut driver=>return result.map_err(|e|protocol_error("provider_driver_failed",e.to_string(),true))?,
@@ -194,7 +194,7 @@ async fn run_serial(
                         },
                         ProviderWireMessage::Request(request)=>{
                             let (reply,response)=oneshot::channel();
-                            shared.send_request(ProviderWireMessage::Request(request),_budget,reply)?;
+                            shared.send_request(ProviderWireMessage::Request(request),_budget,reply).await?;
                             let sender=client.sender.clone();
                             tokio::spawn(async move { if let Ok(Ok(response))=tokio::time::timeout(std::time::Duration::from_secs(30),response).await { let _=sender.send(ProviderWireMessage::Response(response)).await; } });
                         },

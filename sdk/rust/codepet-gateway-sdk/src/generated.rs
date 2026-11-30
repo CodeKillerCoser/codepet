@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 pub use codepet_agent_sdk::*;
-pub use codepet_core_sdk::{ClientId, ConnectionStatus, Cursor, DeviceDescriptor, EventCursor, NativeResourceId, Notice, NoticeActionInput, NoticeActionResult, NoticeSource, PageInfo, ProtocolError, ProtocolVersionOffer, ProtocolVersionSelection, ProviderFeature, ProviderInstanceId, ProviderPluginId, RequestId, RoutedResourceId, RpcError, TimestampMs, TraceContext};
+pub use codepet_core_sdk::{ClientId, ConnectionStatus, Cursor, DeviceDescriptor, EventCursor, JsonObject, NativeResourceId, Notice, NoticeActionInput, NoticeActionResult, NoticeSource, PageInfo, ProtocolError, ProtocolVersionOffer, ProtocolVersionSelection, ProviderFeature, ProviderInstanceId, ProviderPluginId, RequestId, RoutedResourceId, RpcError, TimestampMs, TraceContext};
 
 pub const PROTOCOL_VERSION: u32 = 4;
 pub const MIN_PROTOCOL_VERSION: u32 = 4;
@@ -298,6 +298,25 @@ pub struct ConversationUpsertedEvent {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EventReadRequest {
+    pub after_cursor: EventCursor,
+    pub inventory_epoch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until_cursor: Option<EventCursor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventReadResponse {
+    pub through_cursor: EventCursor,
+    pub has_more: bool,
+    pub refresh_required: bool,
+    pub events: Vec<JsonObject>,
+    pub until_cursor: EventCursor,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EventSubscribeRequest {
     pub after_cursor: EventCursor,
 }
@@ -376,6 +395,8 @@ pub struct HandshakeRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_event_cursor: Option<EventCursor>,
     pub protocol: ProtocolVersionOffer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_read: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -389,6 +410,8 @@ pub struct HandshakeResponse {
     pub inventory_revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inventory_epoch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_read: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1052,6 +1075,9 @@ fn validate_payload(name: &str, value: &serde_json::Value, allow_unknown: bool) 
       },
       "protocol": {
         "ref": "core:ProtocolVersionOffer"
+      },
+      "eventRead": {
+        "type": "boolean"
       }
     },
     "required": [
@@ -1087,6 +1113,9 @@ fn validate_payload(name: &str, value: &serde_json::Value, allow_unknown: bool) 
       "inventoryEpoch": {
         "type": "string",
         "minLength": 1
+      },
+      "eventRead": {
+        "type": "boolean"
       }
     },
     "required": [
@@ -1169,6 +1198,57 @@ fn validate_payload(name: &str, value: &serde_json::Value, allow_unknown: bool) 
     },
     "required": [
       "subscribedAfterCursor"
+    ],
+    "additionalProperties": true
+  },
+  "gateway:EventReadRequest": {
+    "type": "object",
+    "properties": {
+      "afterCursor": {
+        "ref": "core:EventCursor"
+      },
+      "inventoryEpoch": {
+        "type": "string",
+        "minLength": 1
+      },
+      "untilCursor": {
+        "ref": "core:EventCursor"
+      }
+    },
+    "required": [
+      "afterCursor",
+      "inventoryEpoch"
+    ],
+    "additionalProperties": true
+  },
+  "gateway:EventReadResponse": {
+    "type": "object",
+    "properties": {
+      "throughCursor": {
+        "ref": "core:EventCursor"
+      },
+      "hasMore": {
+        "type": "boolean"
+      },
+      "refreshRequired": {
+        "type": "boolean"
+      },
+      "events": {
+        "type": "array",
+        "items": {
+          "ref": "core:JsonObject"
+        }
+      },
+      "untilCursor": {
+        "ref": "core:EventCursor"
+      }
+    },
+    "required": [
+      "throughCursor",
+      "hasMore",
+      "refreshRequired",
+      "events",
+      "untilCursor"
     ],
     "additionalProperties": true
   },
@@ -6382,7 +6462,7 @@ fn validate_payload(name: &str, value: &serde_json::Value, allow_unknown: bool) 
     codepet_core_sdk::validate_protocol_value(schemas, name, value, allow_unknown)
 }
 fn validate_request_params(method: &str, value: &serde_json::Value) -> Result<(), ProtocolError> {
-    match method { "protocol.ping" => validate_payload("gateway:PingRequest",value,false), "protocol.handshake" => validate_payload("gateway:HandshakeRequest",value,false), "protocol.describe" => validate_payload("gateway:ProtocolDescribeRequest",value,false), "event.subscribe" => validate_payload("gateway:EventSubscribeRequest",value,false), "provider.list" => validate_payload("gateway:ProviderListRequest",value,false), "provider.describe" => validate_payload("gateway:ProviderDescribeRequest",value,false), "project.list" => validate_payload("gateway:ProjectListRequest",value,false), "project.get" => validate_payload("gateway:ProjectGetRequest",value,false), "project.create" => validate_payload("gateway:ProjectCreateRequest",value,false), "project.update" => validate_payload("gateway:ProjectUpdateRequest",value,false), "project.delete" => validate_payload("gateway:ProjectDeleteRequest",value,false), "conversation.releaseInteraction" => validate_payload("gateway:ConversationReleaseInteractionRequest",value,false), "conversation.recent" => validate_payload("gateway:ConversationRecentRequest",value,false), "conversation.list" => validate_payload("gateway:ConversationListRequest",value,false), "conversation.search" => validate_payload("gateway:ConversationSearchRequest",value,false), "conversation.get" => validate_payload("gateway:ConversationGetRequest",value,false), "conversation.markRead" => validate_payload("gateway:ConversationMarkReadRequest",value,false), "conversation.acquireInteraction" => validate_payload("gateway:ConversationAcquireInteractionRequest",value,false), "conversation.resume" => validate_payload("gateway:ConversationResumeRequest",value,false), "conversation.create" => validate_payload("gateway:ConversationCreateRequest",value,false), "conversation.inputQueue.get" => validate_payload("gateway:InputQueueGetRequest",value,false), "conversation.inputQueue.enqueue" => validate_payload("gateway:InputQueueEnqueueRequest",value,false), "conversation.inputQueue.withdraw" => validate_payload("gateway:InputQueueWithdrawRequest",value,false), "conversation.inputQueue.steer" => validate_payload("gateway:InputQueueSteerRequest",value,false), "conversation.inputQueue.resume" => validate_payload("gateway:InputQueueResumeRequest",value,false), "conversation.inputQueue.acknowledgeEdit" => validate_payload("gateway:InputQueueAcknowledgeEditRequest",value,false), "turn.steer" => validate_payload("gateway:TurnSteerRequest",value,false), "turn.send" => validate_payload("gateway:TurnSendRequest",value,false), "turn.interrupt" => validate_payload("gateway:TurnInterruptRequest",value,false), "approval.resolve" => validate_payload("gateway:ApprovalResolveRequest",value,false), "codepet.usage.query" => validate_payload("gateway:UsageQueryRequest",value,false), "notice.list" => validate_payload("gateway:NoticeListRequest",value,false), "notice.get" => validate_payload("gateway:NoticeGetRequest",value,false), "notice.action.execute" => validate_payload("gateway:NoticeActionRequest",value,false), "notice.source.setEnabled" => validate_payload("gateway:NoticeSourceSetEnabledRequest",value,false), "terminal.open" => validate_payload("gateway:TerminalOpenRequest",value,false), "terminal.read" => validate_payload("gateway:TerminalReadRequest",value,false), "terminal.write" => validate_payload("gateway:TerminalWriteRequest",value,false), "terminal.resize" => validate_payload("gateway:TerminalResizeRequest",value,false), "terminal.close" => validate_payload("gateway:TerminalCloseRequest",value,false), _ => Ok(()) }
+    match method { "protocol.ping" => validate_payload("gateway:PingRequest",value,false), "protocol.handshake" => validate_payload("gateway:HandshakeRequest",value,false), "protocol.describe" => validate_payload("gateway:ProtocolDescribeRequest",value,false), "event.subscribe" => validate_payload("gateway:EventSubscribeRequest",value,false), "event.read" => validate_payload("gateway:EventReadRequest",value,false), "provider.list" => validate_payload("gateway:ProviderListRequest",value,false), "provider.describe" => validate_payload("gateway:ProviderDescribeRequest",value,false), "project.list" => validate_payload("gateway:ProjectListRequest",value,false), "project.get" => validate_payload("gateway:ProjectGetRequest",value,false), "project.create" => validate_payload("gateway:ProjectCreateRequest",value,false), "project.update" => validate_payload("gateway:ProjectUpdateRequest",value,false), "project.delete" => validate_payload("gateway:ProjectDeleteRequest",value,false), "conversation.releaseInteraction" => validate_payload("gateway:ConversationReleaseInteractionRequest",value,false), "conversation.recent" => validate_payload("gateway:ConversationRecentRequest",value,false), "conversation.list" => validate_payload("gateway:ConversationListRequest",value,false), "conversation.search" => validate_payload("gateway:ConversationSearchRequest",value,false), "conversation.get" => validate_payload("gateway:ConversationGetRequest",value,false), "conversation.markRead" => validate_payload("gateway:ConversationMarkReadRequest",value,false), "conversation.acquireInteraction" => validate_payload("gateway:ConversationAcquireInteractionRequest",value,false), "conversation.resume" => validate_payload("gateway:ConversationResumeRequest",value,false), "conversation.create" => validate_payload("gateway:ConversationCreateRequest",value,false), "conversation.inputQueue.get" => validate_payload("gateway:InputQueueGetRequest",value,false), "conversation.inputQueue.enqueue" => validate_payload("gateway:InputQueueEnqueueRequest",value,false), "conversation.inputQueue.withdraw" => validate_payload("gateway:InputQueueWithdrawRequest",value,false), "conversation.inputQueue.steer" => validate_payload("gateway:InputQueueSteerRequest",value,false), "conversation.inputQueue.resume" => validate_payload("gateway:InputQueueResumeRequest",value,false), "conversation.inputQueue.acknowledgeEdit" => validate_payload("gateway:InputQueueAcknowledgeEditRequest",value,false), "turn.steer" => validate_payload("gateway:TurnSteerRequest",value,false), "turn.send" => validate_payload("gateway:TurnSendRequest",value,false), "turn.interrupt" => validate_payload("gateway:TurnInterruptRequest",value,false), "approval.resolve" => validate_payload("gateway:ApprovalResolveRequest",value,false), "codepet.usage.query" => validate_payload("gateway:UsageQueryRequest",value,false), "notice.list" => validate_payload("gateway:NoticeListRequest",value,false), "notice.get" => validate_payload("gateway:NoticeGetRequest",value,false), "notice.action.execute" => validate_payload("gateway:NoticeActionRequest",value,false), "notice.source.setEnabled" => validate_payload("gateway:NoticeSourceSetEnabledRequest",value,false), "terminal.open" => validate_payload("gateway:TerminalOpenRequest",value,false), "terminal.read" => validate_payload("gateway:TerminalReadRequest",value,false), "terminal.write" => validate_payload("gateway:TerminalWriteRequest",value,false), "terminal.resize" => validate_payload("gateway:TerminalResizeRequest",value,false), "terminal.close" => validate_payload("gateway:TerminalCloseRequest",value,false), _ => Ok(()) }
 }
 fn validate_event_params(method: &str, value: &serde_json::Value) -> Result<(), ProtocolError> {
     match method { "provider.changed" => validate_payload("gateway:ProviderChangedEvent",&value["payload"],true), "provider.removed" => validate_payload("gateway:ProviderRemovedEvent",&value["payload"],true), "project.changed" => validate_payload("gateway:ProjectChangedEvent",&value["payload"],true), "conversation.recentChanged" => validate_payload("gateway:ConversationRecentChangedEvent",&value["payload"],true), "conversation.upserted" => validate_payload("gateway:ConversationUpsertedEvent",&value["payload"],true), "conversation.itemUpserted" => validate_payload("gateway:ConversationItemUpsertedEvent",&value["payload"],true), "conversation.activityChanged" => validate_payload("gateway:ConversationActivityChangedEvent",&value["payload"],true), "conversation.inputQueueChanged" => validate_payload("gateway:InputQueueChangedEvent",&value["payload"],true), "turn.upserted" => validate_payload("gateway:TurnUpsertedEvent",&value["payload"],true), "turn.outputDelta" => validate_payload("gateway:TurnOutputDeltaEvent",&value["payload"],true), "approval.requested" => validate_payload("gateway:ApprovalRequestedEvent",&value["payload"],true), "approval.resolved" => validate_payload("gateway:ApprovalResolvedEvent",&value["payload"],true), "notice.changed" => validate_payload("gateway:NoticeChangedEvent",&value["payload"],true), _ => Ok(()) }
@@ -6404,6 +6484,8 @@ pub enum ProtocolMethod {
     ProtocolDescribe,
     #[serde(rename = "event.subscribe")]
     EventSubscribe,
+    #[serde(rename = "event.read")]
+    EventRead,
     #[serde(rename = "provider.list")]
     ProviderList,
     #[serde(rename = "provider.describe")]
@@ -6485,6 +6567,7 @@ impl ProtocolMethod {
             Self::ProtocolHandshake => "protocol.handshake",
             Self::ProtocolDescribe => "protocol.describe",
             Self::EventSubscribe => "event.subscribe",
+            Self::EventRead => "event.read",
             Self::ProviderList => "provider.list",
             Self::ProviderDescribe => "provider.describe",
             Self::ProjectList => "project.list",
@@ -6530,6 +6613,7 @@ impl ProtocolMethod {
             Self::ProtocolHandshake => ProtocolDispatchLane::Normal,
             Self::ProtocolDescribe => ProtocolDispatchLane::Normal,
             Self::EventSubscribe => ProtocolDispatchLane::Normal,
+            Self::EventRead => ProtocolDispatchLane::Normal,
             Self::ProviderList => ProtocolDispatchLane::Normal,
             Self::ProviderDescribe => ProtocolDispatchLane::Normal,
             Self::ProjectList => ProtocolDispatchLane::Normal,
@@ -6575,6 +6659,7 @@ impl ProtocolMethod {
             Self::ProtocolHandshake => None,
             Self::ProtocolDescribe => None,
             Self::EventSubscribe => None,
+            Self::EventRead => None,
             Self::ProviderList => None,
             Self::ProviderDescribe => None,
             Self::ProjectList => Some(GatewayCapability::ProjectList),
@@ -6620,6 +6705,7 @@ impl ProtocolMethod {
             Self::ProtocolHandshake => "clientToGateway",
             Self::ProtocolDescribe => "clientToGateway",
             Self::EventSubscribe => "clientToGateway",
+            Self::EventRead => "clientToGateway",
             Self::ProviderList => "clientToGateway",
             Self::ProviderDescribe => "clientToGateway",
             Self::ProjectList => "clientToGateway",
@@ -6669,6 +6755,7 @@ impl std::str::FromStr for ProtocolMethod {
             "protocol.handshake" => Ok(Self::ProtocolHandshake),
             "protocol.describe" => Ok(Self::ProtocolDescribe),
             "event.subscribe" => Ok(Self::EventSubscribe),
+            "event.read" => Ok(Self::EventRead),
             "provider.list" => Ok(Self::ProviderList),
             "provider.describe" => Ok(Self::ProviderDescribe),
             "project.list" => Ok(Self::ProjectList),
@@ -6816,6 +6903,12 @@ pub enum ProtocolRequest {
         jsonrpc: String,
         id: RequestId,
         params: EventSubscribeRequest,
+    },
+    #[serde(rename = "event.read")]
+    EventRead {
+        jsonrpc: String,
+        id: RequestId,
+        params: EventReadRequest,
     },
     #[serde(rename = "provider.list")]
     ProviderList {
@@ -7064,6 +7157,11 @@ impl ProtocolRequest {
                 id,
                 params: serde_json::from_value(params).map_err(|error| codec_error("decode event.subscribe request params", error))?,
             }),
+            ProtocolMethod::EventRead => Ok(Self::EventRead {
+                jsonrpc,
+                id,
+                params: serde_json::from_value(params).map_err(|error| codec_error("decode event.read request params", error))?,
+            }),
             ProtocolMethod::ProviderList => Ok(Self::ProviderList {
                 jsonrpc,
                 id,
@@ -7253,6 +7351,7 @@ impl ProtocolRequest {
             Self::ProtocolHandshake { jsonrpc, .. } => jsonrpc,
             Self::ProtocolDescribe { jsonrpc, .. } => jsonrpc,
             Self::EventSubscribe { jsonrpc, .. } => jsonrpc,
+            Self::EventRead { jsonrpc, .. } => jsonrpc,
             Self::ProviderList { jsonrpc, .. } => jsonrpc,
             Self::ProviderDescribe { jsonrpc, .. } => jsonrpc,
             Self::ProjectList { jsonrpc, .. } => jsonrpc,
@@ -7298,6 +7397,7 @@ impl ProtocolRequest {
             Self::ProtocolHandshake { id, .. } => id,
             Self::ProtocolDescribe { id, .. } => id,
             Self::EventSubscribe { id, .. } => id,
+            Self::EventRead { id, .. } => id,
             Self::ProviderList { id, .. } => id,
             Self::ProviderDescribe { id, .. } => id,
             Self::ProjectList { id, .. } => id,
@@ -7343,6 +7443,7 @@ impl ProtocolRequest {
             Self::ProtocolHandshake { .. } => ProtocolMethod::ProtocolHandshake,
             Self::ProtocolDescribe { .. } => ProtocolMethod::ProtocolDescribe,
             Self::EventSubscribe { .. } => ProtocolMethod::EventSubscribe,
+            Self::EventRead { .. } => ProtocolMethod::EventRead,
             Self::ProviderList { .. } => ProtocolMethod::ProviderList,
             Self::ProviderDescribe { .. } => ProtocolMethod::ProviderDescribe,
             Self::ProjectList { .. } => ProtocolMethod::ProjectList,
@@ -7672,6 +7773,10 @@ pub trait ProtocolServer: Send + Sync {
         Box::pin(async { Err(method_not_implemented("event.subscribe")) })
     }
 
+    fn event_read<'a>(&'a self, _request: EventReadRequest) -> ProtocolFuture<'a, EventReadResponse> {
+        Box::pin(async { Err(method_not_implemented("event.read")) })
+    }
+
     fn provider_list<'a>(&'a self, _request: ProviderListRequest) -> ProtocolFuture<'a, ProviderListResponse> {
         Box::pin(async { Err(method_not_implemented("provider.list")) })
     }
@@ -7860,6 +7965,16 @@ pub async fn dispatch<S: ProtocolServer + ?Sized>(server: &S, request: ProtocolR
         },
         ProtocolRequest::EventSubscribe { jsonrpc, id, params } => {
             let response = match server.event_subscribe(params).await {
+                Ok(result) => match serde_json::to_value(result) {
+                    Ok(result) => JsonRpcResponsePayload::Ok { result },
+                    Err(error) => JsonRpcResponsePayload::Error { error: rpc_codec_error("encode response result", error) },
+                },
+                Err(error) => JsonRpcResponsePayload::Error { error: rpc_method_error(error) },
+            };
+            JsonRpcResponse { jsonrpc, id: Some(id), response }
+        },
+        ProtocolRequest::EventRead { jsonrpc, id, params } => {
+            let response = match server.event_read(params).await {
                 Ok(result) => match serde_json::to_value(result) {
                     Ok(result) => JsonRpcResponsePayload::Ok { result },
                     Err(error) => JsonRpcResponsePayload::Error { error: rpc_codec_error("encode response result", error) },
@@ -8311,6 +8426,16 @@ impl<T: ProtocolTransport> ProtocolClient<T> {
             validate_request_params("event.subscribe", &params)?;
             let result = self.transport.request(ProtocolMethod::EventSubscribe, params).await?;
             validate_payload("gateway:EventSubscribeResponse", &result, true)?;
+            serde_json::from_value(result).map_err(|error| codec_error("decode response result", error))
+        })
+    }
+
+    pub fn event_read<'a>(&'a self, request: EventReadRequest) -> ProtocolFuture<'a, EventReadResponse> {
+        Box::pin(async move {
+            let params = serde_json::to_value(request).map_err(|error| codec_error("encode request params", error))?;
+            validate_request_params("event.read", &params)?;
+            let result = self.transport.request(ProtocolMethod::EventRead, params).await?;
+            validate_payload("gateway:EventReadResponse", &result, true)?;
             serde_json::from_value(result).map_err(|error| codec_error("decode response result", error))
         })
     }

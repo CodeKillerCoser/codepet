@@ -30,6 +30,68 @@
       ],
       "additionalProperties": true,
       "description": "EventSubscribeResponse 的成功返回结果。"
+    },
+    "EventReadRequest": {
+      "type": "object",
+      "properties": {
+        "afterCursor": {
+          "$ref": "../../common/types.schema.json#/$defs/EventCursor",
+          "description": "已接纳的公共事件边界。"
+        },
+        "inventoryEpoch": {
+          "type": "string",
+          "minLength": 1,
+          "description": "产生游标的 Host 生命周期。"
+        },
+        "untilCursor": {
+          "$ref": "../../common/types.schema.json#/$defs/EventCursor",
+          "description": "本轮补拉的固定上界；续页原样回传。"
+        }
+      },
+      "required": [
+        "afterCursor",
+        "inventoryEpoch"
+      ],
+      "additionalProperties": true,
+      "description": "从手机上一次累计确认的边界等待下一批公共事件。"
+    },
+    "EventReadResponse": {
+      "type": "object",
+      "properties": {
+        "throughCursor": {
+          "$ref": "../../common/types.schema.json#/$defs/EventCursor",
+          "description": "已接纳的公共事件边界。"
+        },
+        "hasMore": {
+          "type": "boolean",
+          "description": "存在后续事件或需要刷新业务数据。"
+        },
+        "refreshRequired": {
+          "type": "boolean",
+          "description": "历史覆盖不足，按此边界登记刷新。"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "../../common/types.schema.json#/$defs/JsonObject",
+            "description": "按公共游标顺序排列的 Gateway 事件信封。"
+          },
+          "description": "仅包含公共事件。"
+        },
+        "untilCursor": {
+          "$ref": "../../common/types.schema.json#/$defs/EventCursor",
+          "description": "本轮补拉的固定上界；续页原样回传。"
+        }
+      },
+      "required": [
+        "throughCursor",
+        "hasMore",
+        "refreshRequired",
+        "events",
+        "untilCursor"
+      ],
+      "additionalProperties": true,
+      "description": "同一 Host 周期内的有限回放；缺口触发业务刷新。"
     }
   }
 }

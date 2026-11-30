@@ -96,6 +96,9 @@ pub fn init_app_logging() -> io::Result<PathBuf> {
             write_formatted(&line);
         }
     });
+    codepet_host::set_provider_diagnostic_sink(|envelope| {
+        info("provider_lifecycle", envelope);
+    });
     install_panic_hook();
     info("app", &format!("logging initialized path={}", path.display()));
     Ok(path)

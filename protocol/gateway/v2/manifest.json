@@ -94,6 +94,18 @@
       "description": "event.subscribe 的调用定义；请求、结果与幂等性以本条目为准。"
     },
     {
+      "name": "event.read",
+      "direction": "clientToGateway",
+      "idempotency": "safe",
+      "request": {
+        "$ref": "schema.json#/$defs/EventReadRequest"
+      },
+      "response": {
+        "$ref": "schema.json#/$defs/EventReadResponse"
+      },
+      "description": "按累计 ACK 边界读取一批公共事件。"
+    },
+    {
       "name": "provider.list",
       "direction": "clientToGateway",
       "idempotency": "safe",

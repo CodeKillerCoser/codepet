@@ -20,6 +20,8 @@ pub mod notices;
 mod input_queue;
 pub use codepet_provider_data::app_state::APP_STATE_DATABASE;
 mod log_origin;
+mod provider_diagnostics;
+pub use provider_diagnostics::set_provider_diagnostic_sink;
 pub use log_origin::{LogOrigin, format_text_log, format_rtc_log};
 
 pub use providers::catalog::{

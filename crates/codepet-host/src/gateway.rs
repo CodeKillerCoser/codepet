@@ -1,6 +1,6 @@
 use crate::conversation_state::ConversationStateStore;
 use crate::providers::manager::{
-    HostUpdate, PluginManager, PluginRuntimeSnapshot, PluginRuntimeState,
+    AdmittedUpdate, HostUpdate, PluginManager, PluginRuntimeSnapshot, PluginRuntimeState,
     ProviderInstanceRuntimeSnapshot,
 };
 use crate::recent_conversations::RecentSnapshots;
@@ -22,6 +22,7 @@ const MAX_USAGE_DETAIL_BYTES: usize = 16 * 1024;
 const MAX_USAGE_DETAILS_BYTES: usize = 32 * 1024;
 
 mod input_queue;
+mod diagnostics;
 mod provider_updates;
 mod provider_inventory;
 mod notices;
@@ -96,7 +97,7 @@ pub struct ProviderGatewayService {
     manager: Arc<PluginManager>,
     events: Arc<GatewayEventBus>,
     provider_inventory: AsyncMutex<provider_inventory::Inventory>,
-    updates: Mutex<Option<mpsc::Receiver<HostUpdate>>>,
+    updates: Mutex<Option<mpsc::Receiver<AdmittedUpdate>>>,
     forwarding_started: AtomicBool,
     server_name: String,
     server_version: String,
@@ -330,6 +331,23 @@ impl ProviderGatewayService {
         caller_scope: &str,
         request: gateway::ProtocolRequest,
     ) -> gateway::JsonRpcResponse {
+        let mut diagnostic = diagnostics::request_operation(caller_scope, &request);
+        let response = self.dispatch_for_caller_scope_inner(caller_scope, request).await;
+        if let Some(operation) = diagnostic.as_mut() {
+            let code = match &response.response {
+                gateway::JsonRpcResponsePayload::Error { error } => error.data.as_ref().and_then(|data| data["code"].as_str()).or(Some("json_rpc_error")),
+                _ => None,
+            };
+            operation.finish(code);
+        }
+        response
+    }
+
+    async fn dispatch_for_caller_scope_inner(
+        &self,
+        caller_scope: &str,
+        request: gateway::ProtocolRequest,
+    ) -> gateway::JsonRpcResponse {
         let request = match self.terminal_request(caller_scope, request).await {
             Ok(response) => return response,
             Err(request) => request,
@@ -455,14 +473,14 @@ impl ProviderGatewayService {
         let service = Arc::downgrade(self);
         let worker_service = service.clone();
         tokio::spawn(async move {
-            let mut workers = provider_updates::Workers::new(64, move |update| {
+            let mut workers = provider_updates::Workers::new(move |admitted: AdmittedUpdate| {
                 if let Some(service) = worker_service.upgrade() {
-                    if let Err(error) = service.forward_host_update(update) {
+                    if let Err(error) = service.forward_host_update(admitted.update) {
                         eprintln!("Provider Gateway failed to process update: {error:?}");
                     }
                 }
+                drop(admitted.permit);
             });
-            let mut failed = std::collections::BTreeSet::new();
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
             loop {
                 let update = tokio::select! {
@@ -474,29 +492,10 @@ impl ProviderGatewayService {
                 };
                 match update {
                     Some(update) => {
-                        let (plugin_id, generation) = match &update {
-                            HostUpdate::ProviderEvent {
-                                plugin_id,
-                                generation,
-                                ..
-                            } => (plugin_id.clone(), *generation),
-                            HostUpdate::PluginStateChanged { snapshot, .. }
-                            | HostUpdate::InstanceChanged { snapshot, .. } => {
-                                (snapshot.catalog.plugin_id.clone(), snapshot.generation)
-                            }
-                        };
-                        if failed.contains(&(plugin_id.clone(), generation)) {
-                            continue;
-                        }
-                        if workers.dispatch(&plugin_id, update).is_err() {
-                            failed.insert((plugin_id.clone(), generation));
-                            let manager = service.manager.clone();
-                            tokio::spawn(async move {
-                                manager.fail_event_delivery(&plugin_id, generation).await;
-                            });
-                        }
+                        workers.dispatch(update);
                     }
                     None => {
+                        service.events.prune_expired();
                         if let Err(error) = service.publish_recent_invalidations() {
                             eprintln!("Provider Gateway invalidation failed: {error:?}");
                         }

@@ -81,6 +81,8 @@ pub struct ProviderInboundMessage {
 }
 
 struct RpcShared {
+    plugin_id: String,
+    process_id: u32,
     mux: watch::Receiver<Option<Result<transport::Connection, ProtocolError>>>,
     inbound: StdMutex<Option<mpsc::Sender<ProviderInboundMessage>>>,
     next_request_id: AtomicU64,
@@ -136,7 +138,7 @@ impl RpcShared {
             })
     }
 
-    fn send_inbound(
+    async fn send_inbound(
         &self,
         message: ProviderWireMessage,
         permit: codepet_transport::transport::mux::MessagePermit,
@@ -148,19 +150,13 @@ impl RpcShared {
             .and_then(|sender| sender.clone())
             .ok_or_else(|| self.closed_error())?;
         sender
-            .try_send(ProviderInboundMessage { message, permit, reply: None })
-            .map_err(|error| {
-                protocol_error(
-                    "provider_inbound_backpressure",
-                    format!("Provider inbound event queue is unavailable: {error}"),
-                    true,
-                )
-            })
+            .send(ProviderInboundMessage { message, permit, reply: None }).await
+            .map_err(|_| self.closed_error())
     }
 
-    fn send_request(&self, message: ProviderWireMessage, permit: codepet_transport::transport::mux::MessagePermit, reply: tokio::sync::oneshot::Sender<codepet_provider_sdk::JsonRpcResponse>) -> Result<(), ProtocolError> {
+    async fn send_request(&self, message: ProviderWireMessage, permit: codepet_transport::transport::mux::MessagePermit, reply: tokio::sync::oneshot::Sender<codepet_provider_sdk::JsonRpcResponse>) -> Result<(), ProtocolError> {
         let sender=self.inbound.lock().ok().and_then(|s|s.clone()).ok_or_else(||self.closed_error())?;
-        sender.try_send(ProviderInboundMessage{message,permit,reply:Some(reply)}).map_err(|_|protocol_error("provider_inbound_backpressure","Provider request queue is full",true))
+        sender.send(ProviderInboundMessage{message,permit,reply:Some(reply)}).await.map_err(|_|self.closed_error())
     }
 
     async fn wait_inbound_consumed(&self) -> Result<(), ProtocolError> {
@@ -306,6 +302,7 @@ impl ProtocolTransport for ProviderRpcClient {
 }
 
 pub struct PluginProcess {
+    process_id: u32,
     client: ProtocolClient<ProviderRpcClient>,
     shared: Arc<RpcShared>,
     control: mpsc::Sender<ProcessCommand>,
@@ -398,6 +395,8 @@ impl PluginProcess {
         )));
         let (mux_ready, mux_state) = watch::channel(None);
         let shared = Arc::new(RpcShared {
+            plugin_id: descriptor.plugin_id.clone(),
+            process_id,
             mux: mux_state,
             inbound: StdMutex::new(Some(inbound_sender)),
             next_request_id: AtomicU64::new(1),
@@ -440,6 +439,7 @@ impl PluginProcess {
         ));
 
         Ok(Self {
+            process_id,
             client: ProtocolClient::new(ProviderRpcClient::new(shared.clone(), inbound_receiver)),
             shared,
             control: control_sender,
@@ -473,6 +473,8 @@ impl PluginProcess {
     pub(crate) fn is_available(&self) -> bool {
         !self.shared.is_shutting_down() && self.exit_status().is_none()
     }
+
+    pub(crate) fn process_id(&self) -> u32 { self.process_id }
 
     pub fn stderr_diagnostics(&self) -> Vec<StderrDiagnostic> {
         self.diagnostics
@@ -563,6 +565,8 @@ async fn fail_transport(
     control: &mpsc::Sender<ProcessCommand>,
     error: ProtocolError,
 ) {
+    crate::provider_diagnostics::emit("process.transport_failed", serde_json::json!({
+        "pluginId":shared.plugin_id,"pid":shared.process_id,"errorCode":error.code}));
     shared.terminate(error.clone());
     let _ = control
         .send(ProcessCommand::Kill {
@@ -627,16 +631,21 @@ async fn process_monitor(
     stderr: JoinHandle<()>,
     drain_timeout: Duration,
 ) {
+    let mut native_status = None;
+    let mut source = "child_exit";
     let exit = tokio::select! {
         status = child.wait() => match status {
-            Ok(status) => PluginProcessExit {
-                success: status.success(),
-                code: status.code(),
-                reason: if status.success() {
-                    None
-                } else {
-                    Some(format!("Provider process exited with status: {status}"))
-                },
+            Ok(status) => {
+                native_status = Some(status.to_string());
+                PluginProcessExit {
+                    success: status.success(),
+                    code: status.code(),
+                    reason: if status.success() {
+                        None
+                    } else {
+                        Some(format!("Provider process exited with status: {status}"))
+                    },
+                }
             },
             Err(error) => PluginProcessExit {
                 success: false,
@@ -646,8 +655,10 @@ async fn process_monitor(
         },
         command = control.recv() => match command {
             Some(ProcessCommand::Kill { reason }) => {
+                source = crate::provider_diagnostics::termination_cause(Some(&reason));
                 let kill_error = kill_process_tree(&mut child, process_id).await.err();
                 let status = child.wait().await.ok();
+                native_status = status.as_ref().map(ToString::to_string);
                 PluginProcessExit {
                     success: false,
                     code: status.and_then(|status| status.code()),
@@ -658,8 +669,10 @@ async fn process_monitor(
                 }
             }
             None => {
+                source = "control_channel_closed";
                 let _ = kill_process_tree(&mut child, process_id).await;
                 let status = child.wait().await.ok();
+                native_status = status.as_ref().map(ToString::to_string);
                 PluginProcessExit {
                     success: false,
                     code: status.and_then(|status| status.code()),
@@ -668,6 +681,11 @@ async fn process_monitor(
             }
         },
     };
+    let close_error_code = shared.close_error.lock().ok()
+        .and_then(|error| error.as_ref().map(|error| error.code.clone()));
+    crate::provider_diagnostics::emit("process.exited", serde_json::json!({
+        "pluginId":shared.plugin_id,"pid":process_id,"cause":source,
+        "success":exit.success,"exitCode":exit.code,"nativeStatus":native_status,"closeErrorCode":close_error_code}));
     let _ = child.start_kill();
     shared.terminate(protocol_error(
         "provider_process_exited",
@@ -899,6 +917,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    // Both fixtures spawn tracked tasks in this test binary. Keep the baseline
+    // stable while the cleanup assertion measures process-wide task counts.
+    static PROCESS_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn open_file_descriptors() -> usize {
         std::fs::read_dir("/dev/fd")
             .map(|entries| entries.filter_map(Result::ok).count())
@@ -920,6 +942,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn terminal_cases_release_tasks_handles_pending_inbound_and_pipes() {
+        let _fixture = PROCESS_FIXTURE.lock().await;
         let baseline_tasks = ACTIVE_PROCESS_TASKS.load(Ordering::SeqCst);
         let baseline_fds = open_file_descriptors();
         let cases = [
@@ -1036,6 +1059,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn force_kill_terminates_the_provider_process_group() {
+        let _fixture = PROCESS_FIXTURE.lock().await;
+        let baseline = ACTIVE_PROCESS_TASKS.load(Ordering::SeqCst);
         let directory = tempfile::tempdir().unwrap();
         let descendant_pid = directory.path().join("descendant.pid");
         let mut env = BTreeMap::new();
@@ -1081,5 +1106,11 @@ mod tests {
         })
         .await
         .unwrap();
+        drop(process);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ACTIVE_PROCESS_TASKS.load(Ordering::SeqCst) != baseline {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
     }
 }

@@ -340,6 +340,7 @@ fn handshake_request_with_descriptor(
         jsonrpc: "2.0".to_string(),
         id: id.to_string(),
         params: gateway::HandshakeRequest {
+            event_read: None,
             client_id: client_id.to_string(),
             device,
             client_version: "1.0.0".to_string(),
@@ -1778,3 +1779,6 @@ async fn negotiated_channel_handover_fences_old_requests_and_projects_one_active
     server.shutdown().await.unwrap();
     host.manager.shutdown().await;
 }
+
+#[path = "remote_lan_listener/event_read.rs"]
+mod event_read;

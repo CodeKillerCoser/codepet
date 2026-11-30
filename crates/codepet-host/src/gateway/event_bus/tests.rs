@@ -109,3 +109,104 @@ async fn local_replay_preserves_private_and_business_commit_order() {
     }
     assert_eq!(bus.replay(None).unwrap(), vec![second]);
 }
+
+#[test]
+fn acknowledged_pages_span_blocks_and_hot_history_with_private_cursor_holes() {
+    let bus = GatewayEventBus::new(2);
+    let mut expected = Vec::new();
+    for _ in 0..140 {
+        bus.publish(notice()).unwrap();
+        expected.push(bus.publish(business()).unwrap());
+    }
+    let mut after = 0;
+    let mut actual = Vec::new();
+    loop {
+        let page = bus.page(after, None).unwrap();
+        assert!(!page.refresh_required);
+        assert!(page.events.len() <= 64);
+        assert_eq!(bus.page(after, None).unwrap(), page); // Lost response, same cumulative ACK.
+        actual.extend(page.events.into_iter().map(|raw| {
+            serde_json::from_value::<gateway::ProtocolEvent>(serde_json::to_value(raw).unwrap())
+                .unwrap()
+        }));
+        after = event_cursor_sequence(&page.through_cursor).unwrap();
+        if !page.has_more {
+            break;
+        }
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(bus.page(after, None).unwrap().events.len(), 0);
+}
+
+#[test]
+fn expired_evicted_history_requires_refresh_and_new_checkpoint_resumes() {
+    let bus = GatewayEventBus::new(2);
+    for _ in 0..6 {
+        bus.publish(business()).unwrap();
+    }
+    assert!(!bus.page(0, None).unwrap().refresh_required);
+    bus.state
+        .lock()
+        .unwrap()
+        .blocks
+        .prune(std::time::Instant::now() + Duration::from_secs(61));
+    let expired = bus.page(0, None).unwrap();
+    assert!(expired.refresh_required && expired.has_more && expired.events.is_empty());
+    assert_eq!(expired.through_cursor, event_cursor(6));
+    assert_eq!(bus.page(4, None).unwrap().events.len(), 2);
+    bus.publish(business()).unwrap();
+    assert_eq!(bus.page(6, None).unwrap().events.len(), 1);
+}
+
+#[test]
+fn oversized_public_payload_and_replaced_source_require_business_refresh() {
+    let bus = GatewayEventBus::new(2);
+    let mut oversized = business();
+    if let gateway::ProtocolEvent::TurnOutputDelta { params, .. } = &mut oversized {
+        params.payload.delta = "x".repeat(64 * 1024);
+    }
+    bus.publish(oversized).unwrap();
+    assert!(bus.page(0, None).unwrap().refresh_required);
+    bus.publish(business()).unwrap();
+    bus.publish(business()).unwrap();
+    assert!(bus.page(0, None).unwrap().refresh_required);
+    assert_eq!(bus.page(1, None).unwrap().events.len(), 2);
+    bus.invalidate_source();
+    assert!(bus.page(1, None).unwrap().refresh_required);
+}
+
+#[test]
+fn pinned_second_page_excludes_events_published_after_the_first_read() {
+    let bus = GatewayEventBus::new(4);
+    for _ in 0..80 {
+        bus.publish(business()).unwrap();
+    }
+    let first = bus.page(0, None).unwrap();
+    assert!(first.has_more);
+    bus.publish(business()).unwrap();
+    let next = bus
+        .page(
+            event_cursor_sequence(&first.through_cursor).unwrap(),
+            Some(event_cursor_sequence(&first.until_cursor).unwrap()),
+        )
+        .unwrap();
+    assert!(!next.has_more);
+    assert_eq!(next.through_cursor, event_cursor(80));
+    assert_eq!(bus.page(80, None).unwrap().events.len(), 1);
+}
+
+#[test]
+fn byte_pressure_expires_old_blocks_while_recent_cursors_can_still_replay() {
+    let bus = GatewayEventBus::new(1);
+    let mut chunk = business();
+    if let gateway::ProtocolEvent::TurnOutputDelta { params, .. } = &mut chunk {
+        params.payload.delta = "x".repeat(30 * 1024);
+    }
+    for _ in 0..1200 {
+        bus.publish(chunk.clone()).unwrap();
+    }
+    assert!(bus.page(0, None).unwrap().refresh_required);
+    let recent = bus.page(1198, None).unwrap();
+    assert!(!recent.refresh_required && recent.has_more);
+    assert_eq!(recent.through_cursor, event_cursor(1199));
+}

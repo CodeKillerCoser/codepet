@@ -50,6 +50,16 @@ impl ProtocolServer for ProviderGatewayService {
     ) -> gateway::ProtocolFuture<'a, gateway::ConversationRecentResponse> {
         Box::pin(self.conversation_recent_for_scope(DEFAULT_TURN_SEND_CALLER_SCOPE, request))
     }
+    fn event_read<'a>(&'a self, request: gateway::EventReadRequest)
+        -> gateway::ProtocolFuture<'a, gateway::EventReadResponse> {
+        Box::pin(async move {
+            if self.provider_inventory.lock().await.epoch != request.inventory_epoch {
+                return Err(gateway::ProtocolError { code: "gateway_epoch_changed".into(),
+                    message: "Event cursor belongs to a different Host lifetime".into(), retryable: true, details: None });
+            }
+            self.events.read(&request.after_cursor, request.until_cursor.as_deref()).await
+        })
+    }
     fn protocol_describe<'a>(
         &'a self,
         _request: gateway::ProtocolDescribeRequest,
@@ -117,6 +127,7 @@ impl ProtocolServer for ProviderGatewayService {
             let event_cursor = self.current_event_cursor();
             let (epoch, revision, providers) = self.provider_inventory_snapshot(None).await?;
             Ok(gateway::HandshakeResponse {
+                event_read: request.event_read.filter(|enabled| *enabled),
                 inventory_epoch: Some(epoch),
                 inventory_revision: Some(revision),
                 protocol,

@@ -1,3 +1,5 @@
+mod blocks;
+mod pages;
 use super::{
     cursor_error, event_cursor, event_cursor_sequence, gateway_state_error,
     protocol_event_sequence, set_event_cursor,
@@ -36,6 +38,7 @@ impl EventHistory {
 struct GatewayEventState {
     sequence: u64,
     remote_sequence: u64,
+    blocks: blocks::Blocks,
     remote: EventHistory,
     local: EventHistory,
 }
@@ -45,6 +48,7 @@ struct GatewayEventState {
 pub(super) struct GatewayEventBus {
     capacity: usize,
     state: Mutex<GatewayEventState>,
+    changed: tokio::sync::watch::Sender<u64>,
     remote_sender: broadcast::Sender<Arc<gateway::ProtocolEvent>>,
     local_sender: broadcast::Sender<Arc<gateway::ProtocolEvent>>,
 }
@@ -55,6 +59,7 @@ impl GatewayEventBus {
         Self {
             capacity,
             state: Mutex::new(GatewayEventState::default()),
+            changed: tokio::sync::watch::channel(0).0,
             remote_sender: broadcast::channel(capacity).0,
             local_sender: broadcast::channel(capacity).0,
         }
@@ -100,6 +105,8 @@ impl GatewayEventBus {
             } else {
                 state.remote_sequence = sequence;
                 let evicted = state.remote.push(assigned.clone(), self.capacity);
+                if let Some(entry) = &evicted { state.blocks.insert(entry, std::time::Instant::now()); }
+                self.changed.send_replace(sequence);
                 let _ = self.remote_sender.send(assigned.clone());
                 evicted
             };

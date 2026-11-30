@@ -180,6 +180,7 @@ impl PluginManager {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(import_error(error)),
         };
+        self.record_lifecycle_request(plugin_id, "plugin_removal").await;
         if let Err(error) = self.stop_plugin(plugin_id).await {
             // Graceful shutdown can fail even after forced termination succeeded.
             // Continue only when the process owner has confirmed it is gone.

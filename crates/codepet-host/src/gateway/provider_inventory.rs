@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) struct Inventory {
-    epoch: String,
+    pub(super) epoch: String,
     revision: u64,
     providers: BTreeMap<String, gateway::ProviderSummary>,
 }
@@ -36,6 +36,7 @@ impl Inventory {
             .collect::<Vec<_>>()
         {
             let revision = self.next_revision()?;
+            events.invalidate_source();
             events.publish(gateway::ProtocolEvent::ProviderRemoved {
                 jsonrpc: "2.0".into(),
                 params: gateway::ProtocolEventParams {
@@ -54,6 +55,9 @@ impl Inventory {
                 continue;
             }
             let revision = self.next_revision()?;
+            if self.providers.get(&id).is_some_and(|old| old.runtime.generation != provider.runtime.generation) {
+                events.invalidate_source();
+            }
             events.publish(gateway::ProtocolEvent::ProviderChanged {
                 jsonrpc: "2.0".into(),
                 params: gateway::ProtocolEventParams {

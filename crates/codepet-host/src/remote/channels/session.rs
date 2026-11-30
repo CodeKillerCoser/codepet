@@ -1,3 +1,4 @@
+mod event_read;
 use crate::{ProviderGatewayService, RemoteAccessManager, RemoteCredential};
 use codepet_gateway_sdk as gateway;
 use codepet_channel_control_sdk::{ControlPrepare, ControlActivate};
@@ -381,6 +382,9 @@ pub(crate) async fn run_gateway_channel(
     let mut heartbeat = gateway::GatewayHeartbeat::default();
     let mut handshaken = false;
     let mut subscribed = false;
+    let mut reading_events = false;
+    let page_fence = Arc::new(Mutex::new(event_read::PageFence::default()));
+    let mut event_read_negotiated = false;
     let mut event_task: Option<JoinHandle<()>> = None;
     let mut close_frame = None;
     let caller_scope = format!("remote-client:{}", credential.client_id);
@@ -489,7 +493,7 @@ pub(crate) async fn run_gateway_channel(
             }
         };
         let trace_context = observed.trace_context;
-        let request = match observed.message {
+        let mut request = match observed.message {
             gateway::ProviderWireMessage::Request(gateway::JsonRpcInboundRequest::Typed(
                 request,
             )) => request,
@@ -549,6 +553,7 @@ pub(crate) async fn run_gateway_channel(
                 close_frame = Some(close_message(1008, "gateway_client_identity_mismatch"));
                 break;
             }
+            event_read_negotiated = params.event_read == Some(true);
             let device_descriptor = params.device.clone();
             let response_id = id.clone();
             let request = gateway::ProtocolRequest::ProtocolHandshake {
@@ -639,13 +644,36 @@ pub(crate) async fn run_gateway_channel(
             continue;
         }
 
+        if let gateway::ProtocolRequest::EventRead { params, .. } = &mut request {
+            if !event_read_negotiated || subscribed || event_task.as_ref().is_some_and(|task| !task.is_finished()) {
+                let response = json_rpc_error_response("2.0".into(), Some(request.id().clone()),
+                    protocol_error("event_read_unavailable", "Event read was not negotiated or is already pending", true));
+                if !queue_json(&outbound_tx, &response, &mut registration).await { break; }
+                continue;
+            }
+            if !page_fence.lock().unwrap().accept(params) {
+                let response = json_rpc_error_response("2.0".into(), Some(request.id().clone()),
+                    protocol_error("event_ack_invalid", "Cursor does not acknowledge the outstanding page", false));
+                if !queue_json(&outbound_tx, &response, &mut registration).await { break; }
+                continue;
+            }
+            reading_events = true;
+            let response = event_read::respond(gateway.clone(), request, page_fence.clone(),
+                trace_links.clone(), admission.lock().unwrap().clone(), outbound_tx.clone(), stop_tx.subscribe());
+            let failed = transport_failed_tx.clone();
+            event_task = Some(tokio::spawn(async move {
+                if !response.await { let _ = failed.send(true); }
+            }));
+            continue;
+        }
+
         if let gateway::ProtocolRequest::EventSubscribe {
             jsonrpc,
             id,
             params,
         } = &request
         {
-            if subscribed {
+            if subscribed || reading_events {
                 let response = json_rpc_error_response(
                     jsonrpc.clone(),
                     Some(id.clone()),

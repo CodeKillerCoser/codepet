@@ -39,6 +39,8 @@ mod runtime_inventory;
 mod provider_failure_isolation;
 #[path = "manager_gateway/plugin_lifecycle.rs"]
 mod plugin_lifecycle;
+#[path = "manager_gateway/lifecycle_diagnostics.rs"]
+mod lifecycle_diagnostics;
 #[path = "manager_gateway/routing_validation.rs"]
 mod routing_validation;
 #[path = "manager_gateway/historical_recovery.rs"]
@@ -236,6 +238,7 @@ fn event_cursor_sequence(cursor: &str) -> u64 {
 
 fn handshake_request() -> HandshakeRequest {
     HandshakeRequest {
+        event_read: None,
         client_id: "remote-client-handshake".to_string(),
         device: device_descriptor("Remote Test"),
         client_version: "1.0.0".to_string(),

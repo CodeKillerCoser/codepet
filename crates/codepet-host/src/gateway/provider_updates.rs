@@ -1,93 +1,57 @@
-//! A fast router plus bounded ordered workers: no business work on the shared inbox.
+//! Admission is bounded per plugin before the shared router, including work in progress.
+use super::AdmittedUpdate;
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::{sync::mpsc, task::JoinHandle};
 
-struct Worker<T> {
-    sender: mpsc::Sender<T>,
+struct Worker {
+    sender: mpsc::UnboundedSender<AdmittedUpdate>,
     task: JoinHandle<()>,
 }
-pub(super) struct Workers<T> {
-    workers: BTreeMap<String, Worker<T>>,
-    capacity: usize,
-    handler: Arc<dyn Fn(T) + Send + Sync>,
+pub(super) struct Workers {
+    workers: BTreeMap<String, Worker>,
+    handler: Arc<dyn Fn(AdmittedUpdate) + Send + Sync>,
 }
-impl<T: Send + 'static> Workers<T> {
-    pub(super) fn new(capacity: usize, handler: impl Fn(T) + Send + Sync + 'static) -> Self {
+impl Workers {
+    pub(super) fn new(handler: impl Fn(AdmittedUpdate) + Send + Sync + 'static) -> Self {
         Self {
             workers: BTreeMap::new(),
-            capacity: capacity.max(1),
             handler: Arc::new(handler),
         }
     }
-    pub(super) fn dispatch(&mut self, key: &str, value: T) -> Result<(), ()> {
-        let worker = self.workers.entry(key.to_owned()).or_insert_with(|| {
-            let (sender, mut receiver) = mpsc::channel(self.capacity);
-            let handler = self.handler.clone();
-            let task = tokio::spawn(async move {
-                while let Some(value) = receiver.recv().await {
-                    let handler = handler.clone();
-                    if tokio::task::spawn_blocking(move || handler(value))
-                        .await
-                        .is_err()
-                    {
-                        return;
+
+    pub(super) fn dispatch(&mut self, mut value: AdmittedUpdate) {
+        loop {
+            let key = value.plugin_id.clone();
+            let worker = self.workers.entry(key.clone()).or_insert_with(|| {
+                let (sender, mut receiver) = mpsc::unbounded_channel();
+                let handler = self.handler.clone();
+                let task = tokio::spawn(async move {
+                    while let Some(value) = receiver.recv().await {
+                        let handler = handler.clone();
+                        if let Err(error) =
+                            tokio::task::spawn_blocking(move || handler(value)).await
+                        {
+                            eprintln!("Provider update handler failed: {error}");
+                        }
                     }
-                }
+                });
+                Worker { sender, task }
             });
-            Worker { sender, task }
-        });
-        worker.sender.try_send(value).map_err(|_| ())
+            match worker.sender.send(value) {
+                Ok(()) => return,
+                Err(error) => {
+                    value = error.0;
+                    self.workers.remove(&key);
+                }
+            }
+        }
     }
 }
-impl<T> Drop for Workers<T> {
+impl Drop for Workers {
     fn drop(&mut self) {
         for worker in self.workers.values() {
             worker.task.abort();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Condvar, Mutex};
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn slow_provider_and_its_full_queue_do_not_block_other_provider() {
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        struct Release(Arc<(Mutex<bool>, Condvar)>);
-        impl Drop for Release {
-            fn drop(&mut self) {
-                *self.0 .0.lock().unwrap() = true;
-                self.0 .1.notify_all();
-            }
-        }
-        let _release = Release(gate.clone());
-        let (started, mut entering) = mpsc::unbounded_channel();
-        let (finished, mut done) = mpsc::unbounded_channel();
-        let mut workers = Workers::new(1, move |(key, index): (&'static str, usize)| {
-            if key == "a" && index == 0 {
-                started.send(()).unwrap();
-                let mut open = gate.0.lock().unwrap();
-                while !*open {
-                    open = gate.1.wait(open).unwrap();
-                }
-            }
-            let _ = finished.send((key, index));
-        });
-        workers.dispatch("a", ("a", 0)).unwrap();
-        entering.recv().await.unwrap();
-        workers.dispatch("a", ("a", 1)).unwrap();
-        assert!(workers.dispatch("a", ("a", 2)).is_err());
-        workers.dispatch("b", ("b", 0)).unwrap();
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), done.recv())
-                .await
-                .unwrap(),
-            Some(("b", 0))
-        );
-        drop(_release);
-        assert_eq!(done.recv().await, Some(("a", 0)));
-        assert_eq!(done.recv().await, Some(("a", 1)));
     }
 }
 

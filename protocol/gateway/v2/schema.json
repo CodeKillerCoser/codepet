@@ -70,6 +70,10 @@
         },
         "protocol": {
           "$ref": "../../core/v2/schema.json#/$defs/ProtocolVersionOffer"
+        },
+        "eventRead": {
+          "type": "boolean",
+          "description": "客户端可接纳带累计 ACK 的事件页。"
         }
       },
       "required": [
@@ -109,6 +113,10 @@
           "type": "string",
           "minLength": 1,
           "description": "当前 Host Gateway 运行周期的不透明身份；同一周期内 inventoryRevision 才可比较。Host 重启后改变，客户端必须重新握手与获取全量快照，不能由新周期的单个事件重置旧清单。与设备/插件身份及授权无关。与 inventoryRevision 同时提供；同时缺失表示旧 Host。"
+        },
+        "eventRead": {
+          "type": "boolean",
+          "description": "支持累计 ACK 与有界回放的 event.read。"
         }
       },
       "required": [
@@ -204,6 +212,63 @@
       ],
       "additionalProperties": true,
       "description": "EventSubscribeResponse 的成功返回结果。"
+    },
+    "EventReadRequest": {
+      "type": "object",
+      "properties": {
+        "afterCursor": {
+          "$ref": "../../core/v2/schema.json#/$defs/EventCursor"
+        },
+        "inventoryEpoch": {
+          "type": "string",
+          "minLength": 1,
+          "description": "产生游标的 Host 生命周期。"
+        },
+        "untilCursor": {
+          "$ref": "../../core/v2/schema.json#/$defs/EventCursor"
+        }
+      },
+      "required": [
+        "afterCursor",
+        "inventoryEpoch"
+      ],
+      "additionalProperties": true,
+      "description": "从手机上一次累计确认的边界等待下一批公共事件。"
+    },
+    "EventReadResponse": {
+      "type": "object",
+      "properties": {
+        "throughCursor": {
+          "$ref": "../../core/v2/schema.json#/$defs/EventCursor"
+        },
+        "hasMore": {
+          "type": "boolean",
+          "description": "存在后续事件或需要刷新业务数据。"
+        },
+        "refreshRequired": {
+          "type": "boolean",
+          "description": "历史覆盖不足，按此边界登记刷新。"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "../../core/v2/schema.json#/$defs/JsonObject"
+          },
+          "description": "仅包含公共事件。"
+        },
+        "untilCursor": {
+          "$ref": "../../core/v2/schema.json#/$defs/EventCursor"
+        }
+      },
+      "required": [
+        "throughCursor",
+        "hasMore",
+        "refreshRequired",
+        "events",
+        "untilCursor"
+      ],
+      "additionalProperties": true,
+      "description": "同一 Host 周期内的有限回放；缺口触发业务刷新。"
     },
     "GatewayCapability": {
       "type": "string",

@@ -89,8 +89,14 @@ impl PluginManager {
                     result = requests.join_next(), if !requests.is_empty() => {
                         if let Some(Ok((id, result, window))) = result {
                             match &result {
-                                Ok(Outcome::Released) => log("INFO", &plugin_id, &id, generation, "released; clean runtime start accepted"),
-                                Err(error) => log("WARN", &plugin_id, &id, generation, &format!("release failed code={} message={}", error.code, error.message)),
+                                Ok(Outcome::Released) => {
+                                    crate::provider_diagnostics::emit("instance.release_control_result", serde_json::json!({"pluginId":plugin_id,"instanceId":id,"generation":generation,"cause":"automatic_idle","outcome":"released"}));
+                                    log("INFO", &plugin_id, &id, generation, "released; clean runtime start accepted");
+                                },
+                                Err(error) => {
+                                    crate::provider_diagnostics::emit("instance.release_control_result", serde_json::json!({"pluginId":plugin_id,"instanceId":id,"generation":generation,"cause":"automatic_idle","outcome":"error","errorCode":error.code}));
+                                    log("WARN", &plugin_id, &id, generation, &format!("release failed code={}", error.code));
+                                },
                                 _ => {}, // Normal busy/idle polls must not flood logs.
                             }
                             schedule.complete(&id, result.ok(), Instant::now(), window);
