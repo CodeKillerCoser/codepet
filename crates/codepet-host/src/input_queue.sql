@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS conversation_inputs (
     UNIQUE(conversation_id,sequence)
 );
 CREATE INDEX IF NOT EXISTS input_queue_pending ON conversation_inputs(conversation_id,state,sequence);
+CREATE INDEX IF NOT EXISTS input_queue_accepted_turn ON conversation_inputs(conversation_id,target_turn_id,updated_at) WHERE state='accepted';
 CREATE TABLE IF NOT EXISTS input_queue_operations (
     conversation_id INTEGER NOT NULL REFERENCES conversations(id),
     caller TEXT NOT NULL,

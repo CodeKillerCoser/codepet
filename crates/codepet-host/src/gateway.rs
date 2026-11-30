@@ -640,7 +640,7 @@ impl ProviderGatewayService {
                     params: gateway::ProtocolEventParams {
                         event_cursor: event_cursor(0),
                         payload: gateway::ConversationUpsertedEvent {
-                            conversation: sanitize_provider_conversation(params.conversation),
+                            conversation: project_provider_conversation(params.conversation, &[]),
                         },
                     },
                 }

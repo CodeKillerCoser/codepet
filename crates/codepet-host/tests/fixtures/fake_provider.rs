@@ -550,7 +550,9 @@ impl ProtocolServer for FakeProvider {
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     let mut turns=turns.lock().unwrap();
                     if turns.get(&conversation_id).is_some_and(|current|current.resource==completed.resource && current.status==TurnStatus::Running) {
+                        let emit_terminal = conversation_id != "queue-missing-terminal";
                         completed.status=TurnStatus::Completed;turns.insert(conversation_id,completed.clone());
+                        if !emit_terminal { return; }
                         let _=events.publish(ProtocolEvent::EventTurnUpserted{jsonrpc:"2.0".into(),params:TurnUpsertedEvent{turn:completed}});
                     }
                 });

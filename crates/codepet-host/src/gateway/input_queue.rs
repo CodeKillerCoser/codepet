@@ -163,8 +163,8 @@ impl ProviderGatewayService {
                 limit: Some(1),
             })
             .await
-            .map_err(gateway_error)?
-            .conversation;
+            .map_err(gateway_error)?;
+        let snapshot = project_provider_conversation(snapshot.conversation, &snapshot.items);
         if matches!(snapshot.status, gateway::ConversationStatus::Unrecognized(_)) {
             return Err(error("conversation_state_unknown", "Refresh or upgrade before acting on an unknown conversation state"));
         }
@@ -458,21 +458,22 @@ impl ProviderGatewayService {
         };
         let snapshot = match self.input_conversation(&route).await {
             Ok(s) => s,
+            Err(e) if e.retryable => return Ok(()),
             Err(e) => {
                 store.finish(&route, &pending.item.id, None, Some((&e, false)))?;
                 return self.publish_queue_changed(&route);
             }
         };
-        if let Some(turn) = snapshot.active_turn {
-            store.remember_active(&route, &turn.resource)?;
-            return Ok(());
-        }
+
         if matches!(
             snapshot.status,
             gateway::ConversationStatus::Running
                 | gateway::ConversationStatus::WaitingApproval
                 | gateway::ConversationStatus::WaitingUserInput
         ) {
+            if let Some(turn) = &snapshot.active_turn {
+                store.remember_active(&route, &turn.resource)?;
+            }
             return Ok(());
         }
         if !matches!(

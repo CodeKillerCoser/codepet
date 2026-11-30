@@ -293,9 +293,33 @@ pub(super) fn empty_gateway_capabilities(revision: String) -> gateway::GatewayCa
     }
 }
 
-pub(super) fn sanitize_provider_conversation(
+pub(super) fn project_provider_conversation(
     mut conversation: gateway::Conversation,
+    items: &[gateway::ConversationItem],
 ) -> gateway::Conversation {
+    use gateway::{ConversationStatus as C, TurnStatus as T};
+    // Publish and act on the same current-turn projection. A busy Provider
+    // may have no steerable native turn, for example for an external session.
+    if let Some(turn) = &conversation.active_turn {
+        match (&conversation.status, &turn.status) {
+            (C::Archived | C::Unrecognized(_), _) => conversation.active_turn = None,
+            (_, T::Completed | T::Failed | T::Interrupted) => {
+                if conversation.status == C::Running {
+                    conversation.status = if turn.status == T::Failed { C::Error } else { C::Idle };
+                }
+                conversation.active_turn = None;
+            }
+            (C::WaitingApproval | C::WaitingUserInput, _) => {}
+            (_, T::WaitingApproval) => conversation.status = C::WaitingApproval,
+            (_, T::Running | T::Queued) => {
+                let pending = items.iter().any(|item| matches!(item,
+                    gateway::ConversationItem::ApprovalConversationItem(item)
+                        if item.turn == turn.resource && item.approval.status == gateway::ApprovalStatus::Pending));
+                conversation.status = if pending { C::WaitingApproval } else { C::Running };
+            }
+            (_, T::Unrecognized(_)) => conversation.status = C::Unrecognized("unknown-turn-status".into()),
+        }
+    }
     conversation.read_state = None;
     conversation
 }

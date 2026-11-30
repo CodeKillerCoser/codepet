@@ -19,6 +19,10 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+// A send acknowledgement can arrive just before the Provider's read model
+// catches up. After this window dispatch must consult conversation.get again.
+const RECEIPT_GRACE_MS: i64 = 5_000;
+
 pub(crate) struct InputQueueStore {
     path: PathBuf,
 }
@@ -331,16 +335,16 @@ impl InputQueueStore {
         if queue_state(&db, cid)?.1 {
             return Ok(None);
         }
-        let active: Option<String> = db
-            .query_row(
-                "SELECT active_turn_id FROM input_queue_runtime WHERE conversation_id=?1",
-                [cid],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_error)?
-            .flatten();
-        if active.is_some() {
+        let observed_at = now();
+        let confirming_receipt: bool = db.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM input_queue_runtime r JOIN conversation_inputs i
+                  ON i.conversation_id=r.conversation_id AND i.target_turn_id=r.active_turn_id
+                WHERE r.conversation_id=?1 AND i.state='accepted' AND i.updated_at BETWEEN ?2 AND ?3
+            )",
+            params![cid, observed_at - RECEIPT_GRACE_MS, observed_at], |r| r.get(0),
+        ).map_err(db_error)?;
+        if confirming_receipt {
             return Ok(None);
         }
         let row=db.query_row(&format!("{ITEM_SELECT} WHERE conversation_id=?1 AND state IN ('queued','dispatching','steering','blocked','outcomeUnknown') ORDER BY sequence LIMIT 1"),[cid],|r|Ok(PendingInput{item:read_item(r,route)?})).optional().map_err(db_error)?;
@@ -380,6 +384,10 @@ impl InputQueueStore {
                 "Queue item is no longer pending",
             ));
         }
+        // The dispatcher's live read confirmed that the previous turn ended.
+        // A late failure for that turn must not pause the newly claimed input.
+        tx.execute("DELETE FROM input_queue_runtime WHERE conversation_id=?1", [cid])
+            .map_err(db_error)?;
         bump(&tx, cid)?;
         tx.commit().map_err(db_error)
     }

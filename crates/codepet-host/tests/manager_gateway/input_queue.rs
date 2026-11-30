@@ -147,6 +147,31 @@ async fn queue_dispatches_fifo_and_durable_retries_do_not_send_again() {
     manager.shutdown().await;
 }
 #[tokio::test]
+async fn missing_terminal_event_revalidates_live_idle_and_drains_fifo_once() {
+    let (temp, manager, gateway) = fixture().await;
+    let conversation = "queue-missing-terminal";
+    let mut expected = String::new();
+    for request in ["first", "second"] {
+        let result = rpc(&gateway, "phone", "conversation.inputQueue.enqueue", input(conversation, request)).await.unwrap();
+        expected.push_str(&format!("queue:{}\n", result["item"]["id"].as_str().unwrap()));
+    }
+    let starts = || std::fs::read_to_string(temp.path().join("starts")).unwrap_or_default();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while starts().is_empty() { tokio::time::sleep(Duration::from_millis(25)).await; }
+    }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let snapshot = rpc(&gateway, "phone", "conversation.get", json!({"conversation":route(conversation)})).await.unwrap();
+    assert_eq!(snapshot["conversation"]["status"], "idle");
+    assert!(snapshot["conversation"]["activeTurn"].is_null());
+    assert_eq!(starts().lines().count(), 1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while starts().lines().count() < 2 { tokio::time::sleep(Duration::from_millis(50)).await; }
+    }).await.unwrap();
+    assert_eq!(starts(), expected);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn queue_edit_delete_and_steer_share_one_authority_and_keep_callers_isolated() {
     let (temp, manager, gateway) = fixture().await;
     let first = rpc(

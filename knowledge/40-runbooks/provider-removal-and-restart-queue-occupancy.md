@@ -57,3 +57,21 @@ Registry 是 PluginManager 的统一插件注册模块，负责 install/import�
 manager_gateway 全部 50 项通过，包含完整卸载后 PID 已退出、订阅 receiver 关闭、安装目录不存在且未新建归档、同一客户端下一次心跳不含目标 Provider、其他 Provider generation 不变和客户端连接保留；补充优雅退出超时后的强制终止清理，以及卸载后重新安装/订阅。Host lib 串行 111 项通过，含进程组清理测试。前端 37 项通过。上述使用隔离的真实 fixture 子进程；未卸载用户现场四个 Provider。这次涉及原生行为，只有更新原生 App 后才生效。
 
 完整卸载原生包：`/Users/wangxin/Documents/CodePet-builds/provider-remove-restart-20261112/CodePet-macOS-arm64-v4.zip`，完整构建和本地签名验证通过，未公证。构建日志 `/tmp/codepet-registry-desktop-build.log`；最终 Registry 8 项回归通过。未用 UI 热加载替代原生行为升级，未替换当前运行的 App。
+
+## 2026-12-01 同一 Host 生命周期内的过期占用
+
+基于本机运行的 `0.3.12-beta+45df406`、原生 Codex rollout、公开事件日志和只读 SQLite 查询。时间使用本机时区。对话 ID 以 `01a21c44` 开头。
+
+| 时间 | 观察 |
+| --- | --- |
+| 11 月 30 日 01:08:03 | Codex 为 `01a2283e` 开头的 turn 记录了 `turn_aborted`。之后该对话还有多次独立的任务开始和完成记录。 |
+| 12 月 1 日 00:37:18 | Code Pet 的 Provider 事件日志记下同一对话为 `idle`，没有 `activeTurn`。 |
+| 00:38:06 | Host 收到第 8 条队列输入。检查时它仍为 `queued`，无目标 turn、无错误码。队列运行表仍指向 11 月 30 日 01:08 已中断的 turn，对应队列终态表中无记录。 |
+| 00:38:47–00:38:51 | Codex 实例经过 stopping、stopped、starting，随后重新 ready。检查时该对话 `queue_paused=1`。该序列会触发现有暂停路径，日志未记录具体是哪一次调用率先写入暂停。 |
+
+`InputQueueStore::enqueue` 会为一次新的安全发送解除暂停，但拿到空闲快照时没有清理已有的运行占用。`head` 遇到该占用会直接返回，导致 `drive_input_queue` 无机会再次核对 Provider 的当前会话。启动时清理占用只能覆盖 Host 自身重启。手机的引导需要当前详情中存在可寻址的活动 turn，现场的空闲快照不满足该条件。
+
+复核时先关联会话 ID、队列 sequence 和原生 turn ID，再区分 `queued`、`dispatching` 和 `outcomeUnknown`。后续修复应覆盖同一 Host 运行期间漏收终态后的占用校准，并保留刚受理但还未反映在快照上的新 turn、显式暂停及未知结果保护。可在隔离 fixture 中重放“已受理 → 遗漏终态 → 后续确认空闲 → 新输入”，验证 FIFO 只派发一次。此次排查没有操作现场待发项。
+
+
+同一 Host 进程的回归用例为 `missing_terminal_event_revalidates_live_idle_and_drains_fifo_once`。fixture 完成第一轮并丢弃终态通知，验证回执保护、详情返回空闲、队首自动恢复以及两条输入的派发顺序和次数。手机的 `queue_steering_availability_test.dart` 重放有目标的运行中、漏终态后空闲、无目标的外部运行三种状态；标题栏另用仍有旧命令标为 running 的会话验证。

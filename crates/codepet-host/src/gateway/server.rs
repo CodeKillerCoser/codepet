@@ -332,7 +332,7 @@ impl ProtocolServer for ProviderGatewayService {
                 .map_err(gateway_error)?;
             let mut conversations = Vec::with_capacity(response.conversations.len());
             for conversation in response.conversations {
-                let mut conversation = sanitize_provider_conversation(conversation);
+                let mut conversation = project_provider_conversation(conversation, &[]);
                 self.observe_conversation_summary(&conversation)?;
                 self.conversation_state
                     .decorate(DEFAULT_TURN_SEND_CALLER_SCOPE, &mut conversation)
@@ -376,7 +376,7 @@ impl ProtocolServer for ProviderGatewayService {
                 .map_err(gateway_error)?;
             let mut conversations = Vec::with_capacity(response.conversations.len());
             for conversation in response.conversations {
-                let mut conversation = sanitize_provider_conversation(conversation);
+                let mut conversation = project_provider_conversation(conversation, &[]);
                 self.observe_conversation_summary(&conversation)?;
                 self.conversation_state
                     .decorate(DEFAULT_TURN_SEND_CALLER_SCOPE, &mut conversation)
@@ -410,7 +410,7 @@ impl ProtocolServer for ProviderGatewayService {
                 })
                 .await
                 .map_err(gateway_error)?;
-            let mut conversation = sanitize_provider_conversation(response.conversation);
+            let mut conversation = project_provider_conversation(response.conversation, &response.items);
             let items = response.items;
             self.observe_conversation_summary(&conversation)?;
             if self
@@ -635,7 +635,7 @@ impl ProtocolServer for ProviderGatewayService {
                 .await
                 .map_err(gateway_error)?;
             Ok(gateway::ConversationCreateResponse {
-                conversation: sanitize_provider_conversation(response.conversation),
+                conversation: project_provider_conversation(response.conversation, &[]),
             })
         })
     }
