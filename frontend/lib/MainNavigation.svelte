@@ -2,7 +2,7 @@
   import { Button } from "./ui/button/index";
   import { LayoutGrid, GitBranch, Brain, Bot, MonitorSmartphone, BarChart3, Palette, Cat, Settings, Bell, Cpu, Wrench, Info, ShieldCheck } from "@lucide/svelte";
   import logo from "../../src-tauri/icons/icon.png";
-  import { isConnectionRoute, isSettingsRoute, settingsRoutes, type AppRoute } from "./navigation";
+  import { isConnectionRoute, isSettingsRoute, isTaskWorkbenchRoute, settingsRoutes, type AppRoute } from "./navigation";
   export let current: AppRoute;
   export let onNavigate: (route: AppRoute) => void;
   const entries = [
@@ -30,7 +30,7 @@
 {:else}
   <nav class="tabs" aria-label="主导航">
     {#each entries as entry}
-      {@const active = current === entry.route || (entry.route === "worktrees" && current === "extraction") || (entry.route === "connections" && isConnectionRoute(current))}
+      {@const active = current === entry.route || (entry.route === "tasks" && isTaskWorkbenchRoute(current)) || (entry.route === "worktrees" && current === "extraction") || (entry.route === "connections" && isConnectionRoute(current))}
       <Button class={['ui-selectable', active ? 'active selected' : ''].filter(Boolean).join(' ')}  aria-current={active ? "page" : undefined} onclick={() => onNavigate(entry.route)}><svelte:component this={entry.icon} size={16} />{entry.label}</Button>
     {/each}
   </nav>

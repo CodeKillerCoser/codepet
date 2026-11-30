@@ -17,8 +17,9 @@
   import { createSidebarWidth } from "./lib/shell/sidebar";
   import { provideSidePanel } from "./lib/shell/sidePanel";
   import CodexWorkbench from "./lib/CodexWorkbench.svelte";
+  import McpActivity from "./lib/McpActivity.svelte";
   import MainNavigation from "./lib/MainNavigation.svelte";
-  import { createNavigation, connectionRoutes, isConnectionRoute, isSettingsRoute, routeTitle, type AppRoute } from "./lib/navigation";
+  import { createNavigation, connectionRoutes, isConnectionRoute, isSettingsRoute, isTaskWorkbenchRoute, taskWorkbenchRoutes, routeTitle, type AppRoute } from "./lib/navigation";
   import WindowToolbar from "./lib/WindowToolbar.svelte";
   import { basename, extname, join } from "@tauri-apps/api/path";
   import PetSources from "./lib/PetSources.svelte";
@@ -70,7 +71,7 @@
   let recallHistoryTrigger: HTMLElement | undefined;
   let graphRevision = 0;
   let renderedRoute: AppRoute = "tasks";
-  $: isWorkbenchRoute = tab === "tasks" || tab === "worktrees" || tab === "extraction";
+  $: isWorkbenchRoute = isTaskWorkbenchRoute(tab) || tab === "worktrees" || tab === "extraction";
   $: if (tab !== renderedRoute) {
     sidePanel.dismiss(false);
     renderedRoute = tab;
@@ -1092,20 +1093,25 @@
   {#snippet connectionNavigation()}
       <HorizontalTabs items={connectionRoutes} value={tab} label="智能体分区" panelId="connection-panel" onChange={navigation.navigate} />
   {/snippet}
+  {#snippet taskWorkbenchNavigation()}
+      <HorizontalTabs items={taskWorkbenchRoutes} value={tab} label="工作台视图" panelId="codex-workbench-panel" onChange={navigation.navigate} />
+  {/snippet}
   <AppContentPane
     workbench={isWorkbenchRoute}
     canvas={tab === "knowledge"}
     heading={isWorkbenchRoute || tab === "knowledge" ? undefined : pageHeader}
-    navigation={isConnectionRoute(tab) ? connectionNavigation : undefined}
+    navigation={isConnectionRoute(tab) ? connectionNavigation : isTaskWorkbenchRoute(tab) ? taskWorkbenchNavigation : undefined}
     bind:contentElement
   >
     <!-- The panel is focusable only while it has the tabpanel role. -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <div id={isConnectionRoute(tab) ? "connection-panel" : isWorkbenchRoute ? "codex-workbench-panel" : undefined} role={isConnectionRoute(tab) ? "tabpanel" : undefined} aria-labelledby={isConnectionRoute(tab) ? `tab-${tab}` : undefined} tabindex={isConnectionRoute(tab) ? 0 : undefined}>
+    <div id={isConnectionRoute(tab) ? "connection-panel" : isWorkbenchRoute ? "codex-workbench-panel" : undefined} role={isConnectionRoute(tab) || isTaskWorkbenchRoute(tab) ? "tabpanel" : undefined} aria-labelledby={isConnectionRoute(tab) || isTaskWorkbenchRoute(tab) ? `tab-${tab}` : undefined} tabindex={isConnectionRoute(tab) || isTaskWorkbenchRoute(tab) ? 0 : undefined}>
     {#if appearanceVisited && settings}
       <div hidden={tab !== "appearance"}><AppearanceSettings {settings} bind:pending={appearancePending} onChange={(next) => settings = next} onSave={persistSettings} /></div>
     {/if}
-    {#if isWorkbenchRoute}
+    {#if tab === "mcp-activity"}
+      <McpActivity />
+    {:else if isWorkbenchRoute}
       <CodexWorkbench view={tab === "tasks" ? "tasks" : "code"} />
     {:else if tab === "knowledge"}
       <TaskKnowledgePage revision={graphRevision} onModels={() => navigation.navigate('models')} />

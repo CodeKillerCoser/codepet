@@ -94,6 +94,23 @@ pub(crate) async fn task_ledger_request(
         return runtime.save_instructions(revision, text).await;
     }
     let ledger = runtime.ledger();
+    if request["op"] == "mcp-activity" {
+        let filter = serde_json::from_value(
+            request
+                .get("filter")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({})),
+        )
+        .map_err(|error| error.to_string())?;
+        let journal = codepet_task_lineage::mcp_audit::Journal::new(ledger.data_directory());
+        return tauri::async_runtime::spawn_blocking(move || {
+            let page = journal.page(filter)?;
+            serde_json::to_value(page).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+
     tauri::async_runtime::spawn_blocking(move || {
         let id = || request["taskId"].as_str().ok_or("缺少任务 ID".to_owned());
         let value = |receipt| serde_json::to_value(receipt).map_err(|e| e.to_string());

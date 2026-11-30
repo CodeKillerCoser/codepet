@@ -225,12 +225,30 @@ fn moved_app_and_concurrent_clients_share_the_pinned_ledger_without_http() {
     assert_eq!(c.call("find-task-runs", json!({}))["total"], 0);
     let found = a.call("find-task-runs", json!({}));
     assert_eq!(found["total"], 2);
-    assert!(found["runs"].as_array().unwrap().iter().any(|run| {
-        run["runId"] == receipt["runId"] && run["isCurrentRun"] == false
-    }));
-    assert!(found["runs"].as_array().unwrap().iter().any(|run| {
-        run["runId"] == restored.run_id && run["isCurrentRun"] == true
-    }));
+    assert!(found["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|run| { run["runId"] == receipt["runId"] && run["isCurrentRun"] == false }));
+    assert!(found["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|run| { run["runId"] == restored.run_id && run["isCurrentRun"] == true }));
+    let journal = codepet_task_lineage::mcp_audit::Journal::new(&data);
+    let audit = journal.page(Default::default()).unwrap();
+    assert!(audit.items.iter().any(|record| record.tool == "create-task"
+        && record.agent == "managed-stdio-test"
+        && record.caller.as_deref() == Some("managed-test 1")
+        && record.transport == "stdio"
+        && record.status == "success"
+        && record.conversations == ["managed-test-fixture"]
+        && record.receipt["taskId"] == receipt["taskId"]
+        && record.duration_us.is_some()));
+    assert!(audit
+        .items
+        .iter()
+        .any(|record| record.status == "error" && record.error.is_some()));
     a.stop();
     b.stop();
     c.stop();

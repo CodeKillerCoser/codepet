@@ -1,6 +1,11 @@
 import { derived, writable } from "svelte/store";
 
-export type AppRoute = "tasks" | "worktrees" | "knowledge" | "connections" | "devices" | "runtimes" | "usage" | "personalize" | "events" | "settings" | "appearance" | "notifications" | "permissions" | "models" | "extraction" | "about";
+export type AppRoute = "tasks" | "mcp-activity" | "worktrees" | "knowledge" | "connections" | "devices" | "runtimes" | "usage" | "personalize" | "events" | "settings" | "appearance" | "notifications" | "permissions" | "models" | "extraction" | "about";
+export const taskWorkbenchRoutes = [
+  { route: "tasks", label: "任务与验收" },
+  { route: "mcp-activity", label: "活动中心" },
+] as const;
+export const isTaskWorkbenchRoute = (route: AppRoute) => taskWorkbenchRoutes.some(entry => entry.route === route);
 export const connectionRoutes = [
   { route: "connections", label: "活动接入" },
   { route: "runtimes", label: "本机运行时" },
@@ -20,7 +25,7 @@ export const isConnectionRoute = (route: AppRoute) => connectionRoutes.some(entr
 export const routeTitle = (route: AppRoute) => settingsRoutes.find(entry => entry.route === route)?.label
   ?? (isConnectionRoute(route)
     ? "智能体"
-    : route === "tasks"
+    : isTaskWorkbenchRoute(route)
       ? "工作台"
       : (route === "worktrees" || route === "extraction")
         ? "工作树"

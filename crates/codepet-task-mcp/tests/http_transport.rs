@@ -37,6 +37,7 @@ impl Endpoint {
             .header("accept", "application/json, text/event-stream")
             .header("authorization", &self.authorization)
             .header("X-CodePet-Agent", "codex")
+            .header("User-Agent", "CodePet-HTTP-Test/1")
             .header("MCP-Protocol-Version", "2025-06-18")
             .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
     }
@@ -142,6 +143,17 @@ async fn http_writes_share_the_app_ledger_and_survive_restart_without_sessions()
         .call("find-task-runs", json!({"taskId":task_id}))
         .await;
     assert_eq!(task["revision"], 1);
+    let audit = codepet_task_lineage::mcp_audit::Journal::new(&data)
+        .page(Default::default())
+        .unwrap();
+    assert!(audit.items.iter().any(|record| record.transport == "http"
+        && record.agent == "codex"
+        && record.caller.as_deref() == Some("CodePet-HTTP-Test/1")
+        && record.tool == "find-task-runs"
+        && record.duration_us.is_some()));
+    assert!(!serde_json::to_string(&audit)
+        .unwrap()
+        .contains(&reopened.authorization));
     reopened.runtime.shutdown_once().await;
 }
 

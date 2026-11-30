@@ -1,3 +1,4 @@
+import {mcpActivityFixture} from './mcpActivityFixture';
 import {recallHistoryFixture} from './recall-history-fixture';
 import {taskLedgerOverflow} from './taskLedgerOverflow';
 // Browser-only QA fixture. This entry is excluded from production build inputs.
@@ -81,6 +82,9 @@ const runtimeConnections = () => runtimeInventory.map((item) => ({providerId:ite
 mockIPC((command, raw) => {
   if (command === "task_ledger_request") {
     const request = (raw as any).request;
+    if (request.op === "mcp-activity") return mcpActivityFixture(request.filter, new URLSearchParams(location.search).has("auditEmpty"));
+    if (request.op === "list" && new URLSearchParams(location.search).has("audit")) return [];
+
     if(request.op==='model-catalog')return [{id:'ddalcu/Qwen3.8-27B-MLX-Serve-4bit',kind:'llm'},{id:'Qwen3-Embedding-0.6B-8bit',kind:'embedding',dimensions:1024}];
     if(request.op==='local-model-runtime'){
       const absent=new URLSearchParams(location.search).has('mlxMissing');

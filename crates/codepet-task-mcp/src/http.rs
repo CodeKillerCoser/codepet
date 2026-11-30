@@ -171,7 +171,7 @@ impl HttpServer {
             "instructions":include_str!("../instructions.md")})
     }
     pub async fn serve(self) -> io::Result<()> {
-        let ledger = self.ledger;
+        let task_server = TaskServer::new(self.ledger);
         let config = StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
             .with_json_response(true)
@@ -180,7 +180,7 @@ impl HttpServer {
             .enforce_origin_validation()
             .with_cancellation_token(self.shutdown.0.child_token());
         let service = StreamableHttpService::new(
-            move || Ok(TaskServer::new(ledger.clone())),
+            move || Ok(task_server.clone()),
             Arc::new(LocalSessionManager::default()),
             config,
         );

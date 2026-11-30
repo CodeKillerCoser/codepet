@@ -1,18 +1,20 @@
 //! Task memory and append-only collaboration; identity belongs to the connection.
+mod audit;
 pub mod clients;
 pub mod http;
 pub mod instructions;
 pub mod managed;
 pub mod recall;
+use codepet_task_lineage::mcp_audit::Journal;
 use codepet_task_lineage::tasks::{
     Actor, CommentTaskRunInput, CreateTaskInput, CreateTaskRunInput, FindTaskRunsInput,
     FinishTaskRunInput, GetTaskOperationInput, Ledger, ReadTaskRunDetailsInput, UpdateTaskRunInput,
 };
 use rmcp::{
-    handler::server::wrapper::Parameters,
+    handler::server::{tool::ToolCallContext, wrapper::Parameters},
     model::{
-        CallToolResult, ContentBlock, Implementation, InitializeRequestParams, InitializeResult,
-        ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        InitializeRequestParams, InitializeResult, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool, tool_handler, tool_router, RoleServer, ServerHandler, ServiceExt,
@@ -22,6 +24,7 @@ const INSTRUCTIONS: &str = include_str!("../instructions.md");
 #[derive(Clone)]
 pub struct TaskServer {
     ledger: Ledger,
+    journal: Journal,
     recall: std::sync::Arc<recall::Recall>,
     stdio_actor: Actor,
 }
@@ -29,6 +32,7 @@ impl TaskServer {
     pub fn new(ledger: Ledger) -> Self {
         Self {
             recall: recall::Recall::shared(&ledger),
+            journal: Journal::new(ledger.data_directory()),
             ledger: ledger.with_lock_wait(MCP_LOCK_WAIT),
             stdio_actor: Actor::agent("codex").expect("built-in source"),
         }
@@ -227,6 +231,43 @@ impl TaskServer {
 }
 #[tool_handler]
 impl ServerHandler for TaskServer {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        let started = std::time::Instant::now();
+        let parts = context.extensions.get::<axum::http::request::Parts>();
+        let transport = if parts.is_some() { "http" } else { "stdio" };
+        let actor = self.actor(&context);
+        let source = actor.as_ref().map_or("unknown", Actor::source);
+        // Stateless HTTP uses synthetic peer metadata in rmcp. Its User-Agent belongs to this request.
+        let info = if parts.is_none() {
+            context.peer.peer_info()
+        } else {
+            None
+        };
+        let user_agent = parts.and_then(|request| {
+            request
+                .headers
+                .get(axum::http::header::USER_AGENT)?
+                .to_str()
+                .ok()
+        });
+        let caller = audit::caller(
+            info.as_ref().map(|request| &request.client_info),
+            user_agent,
+        );
+        let mut entry = audit::begin(&request, source, transport, caller);
+        audit::save(self.journal.clone(), entry.clone()).await;
+        let outcome = Self::tool_router()
+            .call(ToolCallContext::new(self, request, context))
+            .await;
+        audit::complete(&mut entry, started.elapsed().as_micros() as u64, &outcome);
+        audit::save(self.journal.clone(), entry).await;
+        outcome
+    }
+
     async fn initialize(
         &self,
         request: InitializeRequestParams,
