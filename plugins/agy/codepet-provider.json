@@ -1,0 +1,20 @@
+{
+  "manifestVersion": 2,
+  "pluginId": "dev.codepet.agy.go",
+  "displayName": "Antigravity (Go)",
+  "icon": "https://antigravity.google/favicon.ico",
+  "command": "./bin/codepet-provider-agy",
+  "args": [],
+  "env": {},
+  "transport": "stdio-jsonrpc-v1",
+  "enabled": true,
+  "instances": [
+    {
+      "instanceId": "agy",
+      "instanceKind": "agy",
+      "displayName": "Antigravity",
+      "settings": {},
+      "enabled": true
+    }
+  ]
+}
