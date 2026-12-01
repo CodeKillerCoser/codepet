@@ -402,6 +402,18 @@ impl OpenCodeProtocolMapper {
         items
     }
 
+    pub fn finished_text(&self, turn: &TurnTask, assistant: &str, ordinal: u64, text: String) -> ConversationItem {
+        let id = format!("{assistant}:text:ordinal:{ordinal}");
+        let block = ContentBlock::TextContentBlock(TextContentBlock {
+            content_id: format!("{id}:text"),
+            kind: TextContentBlockKind::Text,
+            text,
+            truncation: None,
+        });
+        self.message_item(id, turn.resource.clone(), &turn.conversation,
+            ConversationItemStatus::Completed, ConversationItemRole::Assistant, vec![block])
+    }
+
     fn assistant_content_item(
         &self,
         message_id: &str,
@@ -412,6 +424,10 @@ impl OpenCodeProtocolMapper {
     ) -> Option<ConversationItem> {
         let resource_id = format!("{message_id}:{}", content.id);
         let mut mapped = match content.kind.as_str() {
+            // 2.x persists an empty placeholder on text.started. Publishing it
+            // as an existing content block makes Remote discard later deltas.
+            "text" if message_status == ConversationItemStatus::Running
+                && content.text.as_deref().unwrap_or_default().is_empty() => None,
             "text" => Some(self.message_item(resource_id, turn.clone(), conversation,
                 message_status, ConversationItemRole::Assistant,
                 content.text.as_deref().map(|text| ContentBlock::TextContentBlock(TextContentBlock {

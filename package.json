@@ -16,6 +16,8 @@
     "tauri": "tauri",
     "providers:stage": "node scripts/stage_provider_plugins.mjs",
     "providers:stage:dev": "node scripts/stage_provider_plugins.mjs --profile debug",
+    "providers:accept": "python3 scripts/provider_acceptance/run.py",
+    "providers:accept:opencode": "python3 scripts/provider_acceptance/opencode.py",
     "providers:test": "node --test scripts/stage_provider_plugins.test.mjs scripts/export_provider_sdk.test.mjs",
     "package:signed": "python3 scripts/package_signed.py",
     "version:check": "node scripts/release_version.mjs",

@@ -127,6 +127,8 @@ async fn native_remote_turns_keep_the_instance_ready() {
         } else {
             vec![ApprovalDecision::Approve, ApprovalDecision::Approve]
         };
+        let modern = std::env::var("CODEPET_OPENCODE_TEST_VERSION").unwrap().split_whitespace().last()
+            .is_some_and(|version| version.trim_start_matches('v').starts_with("2."));
         for (index, decision) in decisions.into_iter().enumerate() {
             let denied = decision == ApprovalDecision::Deny;
             let marker = std::path::Path::new(&workspace).join("codepet-smoke-executed");
@@ -136,6 +138,7 @@ async fn native_remote_turns_keep_the_instance_ready() {
             let mut approvals = 0;
             let mut deltas = Vec::new();
             let mut user_items = Vec::new();
+            let mut finalized = Vec::new();
             let mut steered = false;
             let response = provider
                 .turn_start(TurnStartRequest {
@@ -189,6 +192,8 @@ async fn native_remote_turns_keep_the_instance_ready() {
                         if let Some(ConversationItem::MessageConversationItem(item)) = params.item {
                             if item.role == ConversationItemRole::User && item.turn == response.turn.resource {
                                 user_items.push(item);
+                            } else if item.role == ConversationItemRole::Assistant && item.turn == response.turn.resource {
+                                finalized.push(item);
                             }
                         }
                     }
@@ -273,6 +278,14 @@ async fn native_remote_turns_keep_the_instance_ready() {
             }
 
             if !denied {
+                if modern {
+                    let reply = finalized.iter().find(|item| item.contents.iter().any(|content|
+                        matches!(content, ContentBlock::TextContentBlock(block) if block.text.contains("Smoke complete"))
+                    )).expect("the durable text.ended event must publish the whole answer");
+                    assert!(reply.contents.iter().any(|content|
+                        matches!(content, ContentBlock::TextContentBlock(block) if ids.contains(&block.content_id))
+                    ), "finalized text identity must match history");
+                }
                 assert!(!deltas.is_empty(), "turn {index} emitted no streaming text");
                 assert!(deltas.iter().any(|(_, text)| text.contains("Smoke reasoning")),
                     "the local fixture must exercise reasoning and text together");
@@ -305,6 +318,33 @@ async fn native_remote_turns_keep_the_instance_ready() {
                 })
                 .await
                 .unwrap();
+        }
+        if modern {
+            let running = provider.turn_start(TurnStartRequest {
+                conversation: resource.clone(), client_request_id: "native-interrupt-smoke".into(),
+                capability_revision: started.instance.capabilities.revision.clone(),
+                input: TurnInput { kind: TurnInputKind::Text, text: "native-interrupt-smoke".into() },
+                selection: TurnSelection { access_mode_id: None, reasoning_effort_id: None, model: None },
+            }).await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let event = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("no active output to interrupt");
+                if matches!(event, ProtocolEvent::EventTurnOutputDelta { params, .. }
+                    if params.turn.native_resource_id == running.turn.resource.native_resource_id) { break; }
+            }
+            let mut turn = resource.clone();
+            turn.native_resource_id.clone_from(&running.turn.resource.native_resource_id);
+            let receipt = provider.turn_interrupt(TurnInterruptRequest { conversation: resource.clone(), turn }).await.unwrap();
+            assert_eq!(receipt.turn.status, TurnStatus::Interrupted);
+            loop {
+                let event = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("missing interrupted event");
+                if let ProtocolEvent::EventTurnUpserted { params, .. } = event {
+                    if params.turn.resource == running.turn.resource && params.turn.completed_at.is_some() {
+                        assert_eq!(params.turn, receipt.turn);
+                        break;
+                    }
+                }
+            }
         }
         if std::env::var_os("CODEPET_OPENCODE_TEST_ERROR").is_some() {
             let failed = provider.turn_start(TurnStartRequest {

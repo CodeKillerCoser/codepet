@@ -363,8 +363,14 @@ fn route(
                         }
                     }
                 ]);
-        let messages = messages.as_array().unwrap();
-        let offset = query_parameter(target, "cursor")
+        let mut messages = messages.as_array().unwrap().clone();
+        let cursor = query_parameter(target, "cursor");
+        let descending = query_parameter(target, "order") == Some("desc")
+            || cursor.is_some_and(|value| value.starts_with("desc-"));
+        if descending {
+            messages.reverse();
+        }
+        let offset = cursor.map(|value| value.trim_start_matches("desc-"))
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or_default();
         let limit = query_parameter(target, "limit")
@@ -372,7 +378,9 @@ fn route(
             .unwrap_or(messages.len());
         let end = offset.saturating_add(limit).min(messages.len());
         let data = messages.get(offset..end).unwrap_or_default();
-        let next = (end < messages.len()).then(|| end.to_string());
+        let next = (end < messages.len()).then(|| {
+            if descending { format!("desc-{end}") } else { end.to_string() }
+        });
         return (200, json!({
             "data": data,
             "cursor": {"previous": null, "next": next}

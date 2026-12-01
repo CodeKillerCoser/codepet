@@ -41,3 +41,5 @@ sidecars/task-recall/.venv/
 sidecars/task-recall/**/__pycache__/
 
 artifacts/graph-performance/
+
+artifacts/provider-acceptance/

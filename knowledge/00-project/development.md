@@ -2,6 +2,8 @@
 
 面向需要修改或构建 Code Pet 的开发者。命令均在仓库根目录执行。产品介绍与下载入口见 [README](../../README.md)。
 
+开发或升级会话型 Provider 时，通过模拟器跑完配对、项目、发送和继续会话。声明引导时要从手机队列送入活动轮次；长任务要验证中途重连、后续增量、最终正文和重新打开。每种稳定性场景跑两个新会话，全部通过后交付同一份插件包。入口见 [Provider 模拟器验收流水线](../40-runbooks/provider-emulator-acceptance.md)。
+
 ## 环境要求
 
 - 主要开发和完整功能验证平台是 macOS。项目包含 macOS 透明悬浮窗、Vision 抠图、Terminal/iTerm 激活和 DMG notarization 相关能力。

@@ -61,7 +61,8 @@ def main():
                 return
             permission = 'permission-smoke' in json.dumps(messages) and not any(m['role'] == 'tool' for m in messages)
             remote = 'remote-smoke' in json.dumps(messages)
-            permission = permission or (remote and messages[-1]['role'] == 'user')
+            interrupt = messages[-1]['role'] == 'user' and 'native-interrupt-smoke' in json.dumps(messages[-1])
+            permission = not interrupt and (permission or (remote and messages[-1]['role'] == 'user'))
             tool_names = [t.get('function', {}).get('name') for t in body.get('tools', [])]
             shell_tool = 'shell' if 'shell' in tool_names else 'bash'
             delta = {'role': 'assistant', 'content': 'Smoke complete'}
@@ -78,6 +79,9 @@ def main():
                 if not permission:
                     chunks.insert(0, ({'role': 'assistant', 'reasoning_content': 'Smoke reasoning'}, None))
                 for data, reason in chunks:
+                    if interrupt and reason:
+                        self.wfile.flush()
+                        time.sleep(4)
                     chunk = {'id': 'chatcmpl-smoke', 'object': 'chat.completion.chunk', 'created': int(time.time()),
                         'model': 'smoke', 'choices': [{'index': 0, 'delta': data, 'finish_reason': reason}]}
                     self.wfile.write(('data: ' + json.dumps(chunk) + '\n\n').encode())

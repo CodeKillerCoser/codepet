@@ -160,12 +160,20 @@ impl OpenCodeClient {
         if let Some(cursor) = cursor {
             request = request.query(&[("cursor", cursor)]);
         } else {
-            request = request.query(&[("order", "asc")]);
+            request = request.query(&[("order", "desc")]);
         }
         let response = request.send().map_err(transport_error)?;
-        if self.api_v2.load(Ordering::SeqCst) {
-            crate::compatibility::messages(decode_json(response)?)
-        } else { decode_json(response) }
+        let mut page: OpenCodeMessagePage = if self.api_v2.load(Ordering::SeqCst) {
+            crate::compatibility::messages(decode_json(response)?)?
+        } else {
+            decode_json(response)?
+        };
+        // Remote prepends earlier pages and renders each page oldest first.
+        // Native cursors retain the direction of the first request.
+        if page.data.windows(2).all(|pair| pair[0].time.created >= pair[1].time.created) {
+            page.data.reverse();
+        }
+        Ok(page)
     }
 
     pub fn create_session(
@@ -262,15 +270,22 @@ impl OpenCodeClient {
         }
     }
 
-    pub fn interrupt(&self, session_id: &str) -> Result<(), OpenCodeServerError> {
-        decode_no_content(
-            self.request(
-                self.requests
-                    .post(self.url(&["api", "session", session_id, "interrupt"])?),
-            )
-            .send()
-            .map_err(transport_error)?,
-        )
+    pub fn interrupt(&self, session_id: &str) -> Result<bool, OpenCodeServerError> {
+        let modern = self.api_v2.load(Ordering::SeqCst);
+        // Legacy HTTP 204 does not distinguish idle sessions. 2.x returns
+        // the actual outcome, including false if the session already stopped.
+        let was_active = !modern && self.active_sessions()?.contains_key(session_id);
+        let response = self.request(self.requests.post(self.url(&["api", "session", session_id, "interrupt"])?))
+            .send().map_err(transport_error)?;
+        if modern {
+            #[derive(serde::Deserialize)]
+            struct InterruptReceipt { interrupted: bool }
+            let receipt: InterruptReceipt = decode_json(response)?;
+            Ok(receipt.interrupted)
+        } else {
+            decode_no_content(response)?;
+            Ok(was_active)
+        }
     }
 
     pub fn wait_session(&self, session_id: &str, current: impl Fn() -> bool) -> Result<(), OpenCodeServerError> {
@@ -959,6 +974,31 @@ mod tests {
             assert_eq!(probe.get_args().count(), if expected == "modern" { 2 } else { 0 });
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn modern_interrupt_obeys_the_native_receipt() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for body in [r#"{"interrupted":true}"#, r#"{"interrupted":false}"#, "{}"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0; 2048];
+                let count = stream.read(&mut buffer).unwrap();
+                assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("POST /api/session/test/interrupt "));
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let client = super::OpenCodeClient::new(
+            reqwest::Url::parse(&format!("http://{address}/")).unwrap(), "opencode".into(), "qa".into(),
+        ).unwrap();
+        client.api_v2.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(client.interrupt("test").unwrap());
+        assert!(!client.interrupt("test").unwrap());
+        assert!(client.interrupt("test").is_err());
+        server.join().unwrap();
     }
 
     #[test]

@@ -198,6 +198,17 @@ async fn official_v2_shapes_map_through_the_provider_protocol() {
     );
 
     let fixture_conversation = resource(&route, "ses_fixture");
+    let latest = provider.conversation_get(ConversationGetRequest {
+        conversation: fixture_conversation.clone(), cursor: None, limit: Some(1),
+    }).await.unwrap();
+    assert_eq!(latest.items.len(), 4, "the newest message is the assistant response");
+    let earlier = provider.conversation_get(ConversationGetRequest {
+        conversation: fixture_conversation.clone(),
+        cursor: latest.page_info.unwrap().next_cursor, limit: Some(1),
+    }).await.unwrap();
+    assert_eq!(earlier.items.len(), 1);
+    assert!(matches!(&earlier.items[0], ConversationItem::MessageConversationItem(item)
+        if item.role == ConversationItemRole::User));
     let narrow_page = provider
         .conversation_get(ConversationGetRequest {
             conversation: fixture_conversation.clone(),

@@ -11,3 +11,5 @@ Provider 必须把原生“进入消息历史”的用户输入事件转换为�
 错误展示只能提取原生错误的可读 message（兼容 error/data 内嵌消息和纯文本），不得把 response body、重试元数据或整个对象序列化到会话正文。历史失败、实时失败摘要和工具错误共用同一提取规则；没有可读消息时给出明确的通用错误提示。回归需覆盖带嵌套 HTTP body 的 429、纯文本、内嵌 message、空 message 和缺少 message 的对象。
 
 合并终态错误链路时保留 ProtocolError 的 code、retryable 和安全元数据；可读消息提取通过 execution_error 接入历史与实时失败，继续兼容 OpenCode 1.x 的 HTTP 错误包装解析。
+
+运行中重连需要分别验证下一段流式输出、原生最终正文和历史首屏。OpenCode 2.x 的 `session.text.started` 可先把空正文占位写入原生历史；把该占位当作已有正文会让接收端丢弃同 content ID 的后续增量。`session.text.ended` 携带完整正文，Provider 应按该 step 的 assistantMessageID 和 text ordinal 发布最终 item。稳定性验收同时检查中途重连后的界面和完成后重新打开的界面。通过条件与实跑报告见[模拟器验收](../40-runbooks/provider-emulator-acceptance.md)。
