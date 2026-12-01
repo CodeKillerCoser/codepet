@@ -28,9 +28,10 @@
 - 如果修复过程形成可复用排查路径，更新或新增 `knowledge/40-runbooks/` 下的 runbook。
 - 不要把重要结论只留在聊天记录里。
 
-## 文档
+## 文档与技能
 
 - 编写或审阅活文档时，使用 `.agents/skills/living-dev-doc-writer/`。
+- 进行桌面端 UI 设计、视觉诊断或界面精修时，使用 `.agents/skills/desktop-ui-design/`。
 - 技能主说明放在 `SKILL.md`；可复用 prompt 或参考材料放在该技能的 `references/` 目录。
 - Bug 文档必须证据先行，再给结论。
 - 每个受影响模块都要说明原因；每个风险都要有验证路径。

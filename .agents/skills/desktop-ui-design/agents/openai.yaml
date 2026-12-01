@@ -1,0 +1,8 @@
+interface:
+  display_name: "桌面端 UI 设计"
+  short_description: "按 6 层设计准则进行桌面端界面设计、重构与质感审查"
+  brand_color: "#B45309"
+  default_prompt: "使用 $desktop-ui-design 审阅、设计或精修当前界面的布局、排版、配色与交互质感。"
+
+policy:
+  allow_implicit_invocation: true
