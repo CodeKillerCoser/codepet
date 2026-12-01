@@ -47,3 +47,17 @@
 平台依据：[Apple 文件访问控制](https://support.apple.com/en-ie/guide/security/secddd1d86a6/web)、[文件与文件夹权限设置](https://support.apple.com/en-au/guide/mac-help/mchld5a35146/mac)、[文稿目录用途说明](https://developer.apple.com/documentation/bundleresources/information-property-list/nsdocumentsfolderusagedescription)。
 
 签名依据：[Tauri Ad-Hoc Signing](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing)、[Apple 自签名证书说明](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/Procedures/Procedures.html)、[Apple designated requirement](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/AboutCS/AboutCS.html)。
+
+## 窗口收纳的辅助功能开关已打开，桌宠仍提示授权
+
+2026-11-18 04:06，macOS 的 tccd 针对当前桌宠进程和 `kTCCServiceAccessibility` 记录了 `Failed to match existing code requirement`。已存要求是 cdhash `ec773195…`，运行中的调试包是 `f918a33e…`，应用程序目录的同名包是 `7104e6d3…`。这解释了此次旧授权无法覆盖当前进程。首次授权的是哪份文件仍未知。
+
+复查时先在桌宠收纳窗口中点刷新，用进程路径定位应用包，再用以下命令对照签名和该次请求。窗口选择器通过自身进程的 `AXIsProcessTrusted()` 检查权限。
+
+```sh
+ps -axo pid,comm | rg 'Code Pet.app/Contents/MacOS/code-pet'
+codesign -d -r- "/实际运行路径/Code Pet.app"
+/usr/bin/log show --last 5m --info --style compact --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS[c] "com.codepet.desktop"'
+```
+
+确认签名不匹配后，在辅助功能页面移除旧 Code Pet 条目，将 Finder 中定位的运行包拖入并启用，返回桌宠刷新。如果仍提示权限，退出并重新打开同一包，再查该次请求。以桌宠能够读到窗口列表或显示空列表作为权限检查通过的标准。后续需要跨构建保留授权时，按[固定开发签名手册](macos-stable-development-signing.md)核对签名要求并实测更新。
