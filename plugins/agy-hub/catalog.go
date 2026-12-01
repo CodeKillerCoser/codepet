@@ -1,0 +1,316 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+func millis(v any) int64 {
+	t, e := time.Parse(time.RFC3339Nano, str(v))
+	if e != nil {
+		return 0
+	}
+	return t.UnixMilli()
+}
+func fileURI(path string) string {
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+}
+func localPath(uri string) string {
+	u, e := url.Parse(uri)
+	if e != nil || u.Scheme != "file" || (u.Host != "" && u.Host != "localhost") {
+		return ""
+	}
+	p := filepath.FromSlash(u.Path)
+	if !filepath.IsAbs(p) {
+		return ""
+	}
+	return filepath.Clean(p)
+}
+func summary(id string, raw object) nativeConversation {
+	ann, meta := obj(raw["annotations"]), obj(raw["trajectoryMetadata"])
+	n := nativeConversation{ID: id, Title: str(ann["title"]), ProjectID: str(meta["projectId"]), Preview: str(raw["summary"]), Steps: number(raw["stepCount"]), UpdatedAt: millis(raw["lastModifiedTime"]), Preset: str(ann["permissionPreset"]), Status: "idle", Stamp: digest(raw)}
+	if n.Title == "" {
+		n.Title = n.Preview
+	}
+	if n.ProjectID == "outside-of-project" {
+		n.ProjectID = ""
+	}
+	if n.UpdatedAt == 0 {
+		n.UpdatedAt = millis(raw["createdTime"])
+	}
+	for _, workspace := range array(raw["workspaces"]) {
+		w := obj(workspace)
+		n.Cwd = localPath(str(w["workspaceFolderAbsoluteUri"]))
+		if n.Cwd != "" {
+			break
+		}
+	}
+	switch raw["status"] {
+	case "CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY", "CASCADE_RUN_STATUS_CANCELING":
+		n.Active = true
+	}
+	n.Active = n.Active || raw["notFullyIdle"] == true
+	if n.Active {
+		n.Status = "running"
+	}
+	return n
+}
+func (h *hubClient) watchSummaries() {
+	announced := false
+	for h.ctx.Err() == nil {
+		first := true
+		err := h.subscribe(h.ctx, "JetboxSubscribeToSummaries", object{"backend": "BACKEND_TYPE_LOCAL"}, func(msg object) {
+			h.summaryMu.Lock()
+			defer h.summaryMu.Unlock()
+			if first {
+				h.summaryCache = map[string]nativeConversation{}
+				first = false
+			}
+			for id, v := range obj(msg["updates"]) {
+				row := obj(v)
+				if obj(row["annotations"])["archived"] == true || row["trajectoryType"] == "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION" {
+					delete(h.summaryCache, id)
+					continue
+				}
+				h.summaryCache[id] = summary(id, row)
+			}
+			for _, id := range array(msg["deletes"]) {
+				delete(h.summaryCache, str(id))
+			}
+			h.summaryErr = nil
+			if !announced {
+				close(h.summaryReady)
+				announced = true
+			}
+		})
+		h.summaryMu.Lock()
+		if err == nil {
+			err = errors.New("summary stream ended")
+		}
+		h.summaryErr = err
+		if !announced {
+			close(h.summaryReady)
+			announced = true
+		}
+		h.summaryMu.Unlock()
+		select {
+		case <-h.ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+func (h *hubClient) summaries() ([]nativeConversation, error) {
+	select {
+	case <-h.ctx.Done():
+		return nil, h.ctx.Err()
+	case <-time.After(8 * time.Second):
+		return nil, errors.New("Hub summary snapshot timed out")
+	case <-h.summaryReady:
+	}
+	h.summaryMu.Lock()
+	defer h.summaryMu.Unlock()
+	if h.summaryErr != nil {
+		return nil, h.summaryErr
+	}
+	rows := make([]nativeConversation, 0, len(h.summaryCache))
+	for _, n := range h.summaryCache {
+		rows = append(rows, n)
+	}
+	return rows, nil
+}
+func (h *hubClient) projects() ([]object, error) {
+	res, e := h.short("ListProjects", object{"backend": "BACKEND_TYPE_LOCAL"})
+	if e != nil {
+		return nil, e
+	}
+	ids := array(res["projectIds"])
+	rows := []object{}
+	for start := 0; start < len(ids); start += 64 {
+		r, e := h.short("ReadProjects", object{"ids": ids[start:min(start+64, len(ids))]})
+		if e != nil {
+			return nil, e
+		}
+		if len(array(r["failedIds"])) > 0 {
+			return nil, errors.New("Hub could not read one or more listed projects")
+		}
+		for _, raw := range array(r["projects"]) {
+			v := obj(raw)
+			id, name := str(v["id"]), str(v["name"])
+			if id == "" || name == "" || filepath.Base(id) != id {
+				return nil, errors.New("invalid native project identity")
+			}
+			if v["archived"] == true {
+				continue
+			}
+			roots := []any{}
+			for _, item := range array(obj(v["projectResources"])["resources"]) {
+				x := obj(item)
+				uri := str(x["folderUri"])
+				if uri == "" {
+					uri = str(obj(x["gitFolder"])["folderUri"])
+				}
+				if path := localPath(uri); path != "" {
+					roots = append(roots, object{"path": path})
+				}
+			}
+			if len(roots) == 0 {
+				continue
+			}
+			updated := millis(v["updatedAt"])
+			var created int64
+			home, _ := os.UserHomeDir()
+			if st, err := os.Stat(filepath.Join(home, ".gemini", "config", "projects", id+".json")); err == nil {
+				created = fileCreatedAt(st)
+				if updated == 0 {
+					updated = st.ModTime().UnixMilli()
+				}
+			}
+			rows = append(rows, object{"nativeId": id, "name": name, "roots": roots, "createdAt": created, "updatedAt": updated, "metadata": object{}})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := str(rows[i]["name"]), str(rows[j]["name"])
+		if a == b {
+			return str(rows[i]["nativeId"]) < str(rows[j]["nativeId"])
+		}
+		return a < b
+	})
+	for index, v := range rows {
+		v["position"] = index
+	}
+	return rows, nil
+}
+func (h *hubClient) project(id string) (object, error) {
+	rows, e := h.projects()
+	if e != nil {
+		return nil, e
+	}
+	for _, v := range rows {
+		if v["nativeId"] == id {
+			return v, nil
+		}
+	}
+	return nil, protocolError("not_found", "unknown local Hub project")
+}
+func (p *provider) projectValue(route, n object) object {
+	v := clone(n)
+	id := str(v["nativeId"])
+	delete(v, "nativeId")
+	v["resource"] = routed(route, id)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if extra := p.projectMetadata[id]; extra != nil {
+		v["metadata"] = clone(extra)
+	}
+	return v
+}
+func (p *provider) projectRequest(method string, params object) (object, error) {
+	route := obj(params["route"])
+	if method == "project.get" {
+		route = obj(params["project"])
+	}
+	h, e := p.readyHub(route)
+	if e != nil {
+		return nil, e
+	}
+	switch method {
+	case "project.get":
+		v, e := h.project(str(route["nativeResourceId"]))
+		if e != nil {
+			return nil, e
+		}
+		return object{"project": p.projectValue(route, v)}, nil
+	case "project.create":
+		return p.createProject(h, route, params)
+	}
+	projects, e := h.projects()
+	if e != nil {
+		return nil, e
+	}
+	rows := make([]object, 0, len(projects))
+	for _, v := range projects {
+		rows = append(rows, p.projectValue(route, v))
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	page, info, _, e := p.snapshotPageLocked(params, "projects/"+p.routeBindingLocked(route), rows)
+	return object{"projects": page, "pageInfo": info}, e
+}
+func (p *provider) createProject(h *hubClient, route, args object) (object, error) {
+	p.projectMu.Lock()
+	defer p.projectMu.Unlock()
+	name := strings.TrimSpace(str(args["name"]))
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return nil, invalid("invalid local project name")
+	}
+	roots := array(args["roots"])
+	if len(roots) == 0 {
+		home, _ := os.UserHomeDir()
+		roots = []any{object{"path": filepath.Join(home, ".codepet", "remote_workspace", "agy-hub", name)}}
+	}
+	resources := []any{}
+	for _, root := range roots {
+		path := str(obj(root)["path"])
+		if !filepath.IsAbs(path) {
+			return nil, invalid("project root must be absolute")
+		}
+		resources = append(resources, object{"folderUri": fileURI(path)})
+	}
+	key := routeKey(route) + "/project/" + str(args["idempotencyKey"])
+	p.mu.Lock()
+	op, exists := p.operations[key]
+	if exists && op.Hash != digest(args) {
+		p.mu.Unlock()
+		return nil, invalid("project idempotency key reused for another request")
+	}
+	if !exists {
+		op = nativeOperation{Hash: digest(args), ProjectID: newID()}
+		p.operations[key] = op
+		if e := p.saveLocked(); e != nil {
+			delete(p.operations, key)
+			p.mu.Unlock()
+			return nil, e
+		}
+	}
+	p.mu.Unlock()
+	found, e := h.short("ReadProjects", object{"ids": []string{op.ProjectID}})
+	if e != nil {
+		return nil, e
+	}
+	if len(array(found["failedIds"])) > 0 {
+		return nil, errors.New("failed to verify native project receipt")
+	}
+	if len(array(found["projects"])) == 0 {
+		for _, root := range roots {
+			if e := os.MkdirAll(str(obj(root)["path"]), 0700); e != nil {
+				return nil, e
+			}
+		}
+		if _, e = h.short("CreateProject", object{"backend": "BACKEND_TYPE_LOCAL", "project": object{"id": op.ProjectID, "name": name, "projectResources": object{"resources": resources}}}); e != nil {
+			return nil, e
+		}
+	}
+	row, e := h.project(op.ProjectID)
+	if e != nil {
+		return nil, fmt.Errorf("read created project: %w", e)
+	}
+	p.mu.Lock()
+	p.projectMetadata[op.ProjectID] = obj(args["metadata"])
+	e = p.saveLocked()
+	p.mu.Unlock()
+	if e != nil {
+		return nil, e
+	}
+	val := p.projectValue(route, row)
+	if !exists {
+		p.emit("event.projectChanged", object{"project": full(route, op.ProjectID), "changeType": "created", "revision": newID()})
+	}
+	return object{"project": val}, nil
+}

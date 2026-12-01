@@ -1,0 +1,20 @@
+{
+  "manifestVersion": 2,
+  "pluginId": "dev.codepet.agy.hub",
+  "displayName": "Antigravity Hub",
+  "icon": "https://antigravity.google/favicon.ico",
+  "command": "./bin/codepet-provider-agy-hub",
+  "args": [],
+  "env": {},
+  "transport": "stdio-jsonrpc-v1",
+  "enabled": true,
+  "instances": [
+    {
+      "instanceId": "agy-hub",
+      "instanceKind": "agy-hub",
+      "displayName": "Antigravity Hub",
+      "settings": {},
+      "enabled": true
+    }
+  ]
+}
