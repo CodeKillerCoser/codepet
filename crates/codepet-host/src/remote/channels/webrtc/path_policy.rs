@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use webrtc::{
     api::setting_engine::SettingEngine,
-    ice::network_type::NetworkType,
+    ice::{mdns::MulticastDnsMode, network_type::NetworkType},
     peer_connection::{
         configuration::RTCConfiguration, policy::ice_transport_policy::RTCIceTransportPolicy,
     },
@@ -24,6 +24,9 @@ pub(super) enum PathPolicy {
 impl PathPolicy {
     pub(super) fn configure(self, configuration: &mut RTCConfiguration) -> SettingEngine {
         let mut settings = SettingEngine::default();
+        // Host ICE policies only accept literal IP candidates; disabling mDNS
+        // avoids binding an extra 0.0.0.0:5353 UDP socket per peer connection.
+        settings.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
         match self {
             Self::Ipv6Direct => {
                 settings.set_network_types(vec![NetworkType::Udp6]);

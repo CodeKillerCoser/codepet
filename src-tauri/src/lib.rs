@@ -344,6 +344,17 @@ pub fn run() {
         eprintln!("failed to initialize Code Pet file logging: {error}");
     }
     app_log::log_app_start_banner();
+    match platform::process_limits::ensure_open_file_limit() {
+        Ok(Some(adjusted)) => app_log::info(
+            "app",
+            &format!(
+                "raised process open-file soft limit from={} to={} hard={}",
+                adjusted.previous_soft, adjusted.new_soft, adjusted.hard
+            ),
+        ),
+        Ok(None) => {}
+        Err(error) => app_log::warn("app", &format!("failed to raise open-file limit: {error}")),
+    }
     app_log::info("app", "tauri builder initializing");
 
     // Supplying Assets to the macro prevents HTML/JS/CSS from being embedded.

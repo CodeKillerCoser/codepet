@@ -244,8 +244,17 @@ async fn answer_offer_with_policy(
         let _lease = lease;
         let opened = tokio::select! {
             result = timeout(trickle_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())).unwrap_or(OPEN_TIMEOUT), async {
+                use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
                 while dc.ready_state() != RTCDataChannelState::Open {
-                    if dc.ready_state() == RTCDataChannelState::Closed { return false; }
+                    if matches!(
+                        dc.ready_state(),
+                        RTCDataChannelState::Closing | RTCDataChannelState::Closed
+                    ) || matches!(
+                        _lease.0.connection_state(),
+                        RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
+                    ) {
+                        return false;
+                    }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 true
@@ -259,6 +268,9 @@ async fn answer_offer_with_policy(
             run_gateway_channel(channel, gateway, access, credential, registration, supports_control).await;
         }
         diagnostic.stats(&_lease.0, "closing").await;
+        if let Err(err) = _lease.0.close().await {
+            diagnostic.emit("peer.close.failed", json!({"reason": err.to_string()}));
+        }
         diagnostic.emit("channel.close", json!({}));
     });
     Ok(answer)
@@ -295,7 +307,9 @@ fn apply_remote_updates(
                         "ice.update.failed",
                         json!({"cause":"invalidOrUnavailableUpdate"}),
                     );
-                    let _ = peer.close().await;
+                    if let Err(err) = peer.close().await {
+                        update_diag.emit("peer.close.failed", json!({"reason": err.to_string()}));
+                    }
                     break;
                 }
             };
@@ -397,6 +411,213 @@ mod trickle_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_during_slow_stun_gathering_and_update_errors_releases_udp_sockets() {
+        use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
+        use webrtc::ice_transport::ice_server::RTCIceServer;
+        use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+
+        // Minimal RFC 5389 STUN Binding Response server with configurable delay.
+        let stun_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stun_addr = stun_sock.local_addr().unwrap();
+        let stun_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, src)) = stun_sock.recv_from(&mut buf).await {
+                if n < 20 {
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let mut resp = Vec::with_capacity(32);
+                resp.extend_from_slice(&[0x01, 0x01]);
+                resp.extend_from_slice(&12u16.to_be_bytes());
+                resp.extend_from_slice(&buf[4..20]);
+                resp.extend_from_slice(&0x0020u16.to_be_bytes());
+                resp.extend_from_slice(&8u16.to_be_bytes());
+                resp.push(0);
+                resp.push(0x01);
+                resp.extend_from_slice(&(src.port() ^ 0x2112).to_be_bytes());
+                if let std::net::IpAddr::V4(ip) = src.ip() {
+                    resp.extend_from_slice(&(u32::from(ip) ^ 0x2112_A442).to_be_bytes());
+                }
+                let _ = stun_sock.send_to(&resp, src).await;
+            }
+        });
+
+        let offer_api = APIBuilder::new().build();
+        let offer_peer = offer_api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap();
+        let _offer_dc = offer_peer
+            .create_data_channel(
+                "codepet.gateway.v1",
+                Some(RTCDataChannelInit {
+                    ordered: Some(true),
+                    negotiated: Some(0),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let raw_offer = offer_peer.create_offer(None).await.unwrap();
+        let _ = offer_peer.close().await;
+        drop(offer_peer);
+
+        let empty_offer_sdp = raw_offer
+            .sdp
+            .lines()
+            .filter(|l| !l.starts_with("a=candidate:") && *l != "a=end-of-candidates")
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n";
+
+        let host_addrs_from_sdp = |sdp: &str| -> Vec<SocketAddr> {
+            sdp.lines()
+                .filter(|l| l.starts_with("a=candidate:"))
+                .filter_map(|l| {
+                    let f: Vec<_> = l.split_whitespace().collect();
+                    if f.get(7) != Some(&"host") || !f[2].eq_ignore_ascii_case("udp") {
+                        return None;
+                    }
+                    Some(SocketAddr::new(f[4].parse().ok()?, f[5].parse().ok()?))
+                })
+                .collect()
+        };
+
+        // Case 1: Close while slow STUN gathering is in flight; late candidates must not leak.
+        let mut cfg = RTCConfiguration {
+            ice_servers: vec![RTCIceServer {
+                urls: vec![format!("stun:{stun_addr}")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = PathPolicy::Ipv4Direct.configure(&mut cfg);
+        let peer = Arc::new(
+            APIBuilder::new()
+                .with_setting_engine(settings)
+                .build()
+                .new_peer_connection(cfg)
+                .await
+                .unwrap(),
+        );
+        let collected = Arc::new(std::sync::Mutex::new(Vec::<SocketAddr>::new()));
+        let collected_cb = collected.clone();
+        peer.on_ice_candidate(Box::new(move |cand| {
+            if let Some(cand) = cand {
+                if let Ok(json) = cand.to_json() {
+                    let f: Vec<_> = json.candidate.split_whitespace().collect();
+                    if f.get(7) == Some(&"host") && f[2].eq_ignore_ascii_case("udp") {
+                        if let (Ok(ip), Ok(port)) = (f[4].parse(), f[5].parse()) {
+                            collected_cb.lock().unwrap().push(SocketAddr::new(ip, port));
+                        }
+                    }
+                }
+            }
+            Box::pin(async {})
+        }));
+        peer.set_remote_description(RTCSessionDescription::offer(empty_offer_sdp.clone()).unwrap())
+            .await
+            .unwrap();
+        let ans = peer.create_answer(None).await.unwrap();
+        peer.set_local_description(ans).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        peer.close().await.unwrap();
+        // Wait past the 120ms STUN response so any late candidate would have arrived.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(Arc::strong_count(&peer), 1);
+        drop(peer);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for addr in collected.lock().unwrap().iter() {
+            assert!(
+                StdUdpSocket::bind(addr).is_ok(),
+                "host candidate {addr} still bound after close during gathering"
+            );
+        }
+
+        // Case 2: Production update-error (404) close path releases all candidate ports and
+        // unblocks the open-wait loop immediately rather than waiting 55s.
+        let mut cfg = RTCConfiguration {
+            ice_servers: vec![RTCIceServer {
+                urls: vec![format!("stun:{stun_addr}")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = PathPolicy::Ipv4Direct.configure(&mut cfg);
+        let peer = Arc::new(
+            APIBuilder::new()
+                .with_setting_engine(settings)
+                .build()
+                .new_peer_connection(cfg)
+                .await
+                .unwrap(),
+        );
+        let dc = peer
+            .create_data_channel(
+                "codepet.gateway.v1",
+                Some(RTCDataChannelInit {
+                    ordered: Some(true),
+                    negotiated: Some(0),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        peer.set_remote_description(RTCSessionDescription::offer(empty_offer_sdp).unwrap())
+            .await
+            .unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        apply_remote_updates(&peer, rx, PathPolicy::Ipv4Direct, Diagnostic::new("test"));
+        let mut ready = peer.gathering_complete_promise().await;
+        let ans = peer.create_answer(None).await.unwrap();
+        peer.set_local_description(ans).await.unwrap();
+        timeout(Duration::from_secs(5), ready.recv()).await.unwrap();
+        let local_sdp = peer.local_description().await.unwrap().sdp;
+        let host_addrs = host_addrs_from_sdp(&local_sdp);
+        assert!(!host_addrs.is_empty());
+
+        tx.send(Ok(vec![
+            webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
+                candidate: "candidate:1 1 udp 2122260223 198.51.100.1 40001 typ host".into(),
+                sdp_mid: Some("0".into()),
+                sdp_mline_index: Some(0),
+                ..Default::default()
+            },
+        ]))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx.send(Err(rtc_error("404"))).await.unwrap();
+
+        timeout(Duration::from_secs(2), async {
+            while !matches!(
+                dc.ready_state(),
+                RTCDataChannelState::Closing | RTCDataChannelState::Closed
+            ) && !matches!(
+                peer.connection_state(),
+                RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
+            ) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("update error must wake open-wait condition promptly");
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(dc);
+        drop(peer);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for addr in &host_addrs {
+            assert!(
+                StdUdpSocket::bind(addr).is_ok(),
+                "host candidate {addr} still bound after 404 update-error close"
+            );
+        }
+
+        stun_task.abort();
     }
 }
 

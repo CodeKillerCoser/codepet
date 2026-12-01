@@ -128,3 +128,7 @@ Remote `log_context.dart` 在生产日志时同步读取 PID、系统线程 ID�
 验证：Remote diagnostics/gateway/settings 144 项测试通过，相关 analyze 通过；Host 来源跨线程/RTC 格式 2 项通过，Tauri app_log 9 项通过。Tauri 检查需沿用本仓库测试设置 `TAURI_CONFIG='{"app":{"macOSPrivateApi":false}}'`，裸命令被已有配置/feature 检查拦截。独立 Dart AOT 可执行探针确认真实线程 ID 与文件行号；这不等同于 Android 新安装包实机验收。本轮尚未构建/替换桌面和手机 Release。
 
 规约见 [文本日志格式与来源上下文](../60-rules/text-log-origin.md)。VPS 自有信令与第三方 coturn 的既有日志配置未在此客户端格式修改中部署更新；排查 486 仍须结合 coturn 证据。
+
+## 2026-12-01：macOS `Too many open files`（UDP FD 泄漏）排查与修复
+
+当 macOS 桌面日志中出现 `ipv4-direct` 连接的 `ice.stats` 长时间停滞在 `in-progress`/`waiting` 不推进、并伴随进程 UDP socket 数持续增长直至 `EMFILE` 时，按 [macOS WebRTC UDP 文件描述符泄漏修复复盘](webrtc-macos-udp-fd-leak.md) 排查；相关生命周期与补丁约束见 [WebRTC UDP Socket 生命周期与上游补丁约束](../60-rules/webrtc-udp-socket-lifecycle.md)。

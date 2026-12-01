@@ -79,3 +79,7 @@ tauri-plugin-autostart = "2"
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
+
+[patch.crates-io]
+webrtc-util = { path = "../crates/vendor/webrtc-util" }
+webrtc-ice = { path = "../crates/vendor/webrtc-ice" }

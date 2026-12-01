@@ -11,4 +11,12 @@ members = [
     "providers/codepet-provider-claude",
     "providers/codepet-provider-opencode",
 ]
+exclude = [
+    "vendor/webrtc-util",
+    "vendor/webrtc-ice",
+]
 resolver = "2"
+
+[patch.crates-io]
+webrtc-util = { path = "vendor/webrtc-util" }
+webrtc-ice = { path = "vendor/webrtc-ice" }
