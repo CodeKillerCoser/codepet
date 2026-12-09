@@ -161,8 +161,9 @@ fn start_turn_resource_from_fresh_provider() -> String {
     let response = read_response(&mut stdout, "shutdown");
     assert_eq!(response["result"]["accepted"], true);
     drop(stdin);
+    let status = child.wait().unwrap();
     drop(stdout);
-    assert!(child.wait().unwrap().success());
+    assert!(status.success(), "provider exited with {status}");
     resource.unwrap()
 }
 

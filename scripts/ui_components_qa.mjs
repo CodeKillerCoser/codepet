@@ -34,10 +34,10 @@ try {
   }
   await go();
   await button('设置').click();
-  for (const label of ['通用', '外观与桌宠', '通知', '权限', '关于']) {
+  for (const label of ['通用', '外观', '桌宠', '通知', '权限', '关于']) {
     await button(label).click(); await screenshot(label); await fits(label);
   }
-  await button('外观与桌宠').click();
+  await button('外观').click();
   await button('深色模式').click();
   await page.waitForFunction(() => window.__getAppSettings().appearance.theme === 'dark');
   await screenshot('appearance-dark');
@@ -53,7 +53,7 @@ try {
   await angle.fill('135');
   await button('关于').click();
   await page.waitForFunction(() => window.__getAppSettings().appearance.runningBubble.backgroundColor.includes('135deg'));
-  await button('外观与桌宠').click();
+  await button('外观').click();
   assert.equal(await breathing.getAttribute('aria-checked'), 'false');
   await button('浅色模式').click();
   await button('通知').click();
@@ -68,32 +68,32 @@ try {
   await titleInput.fill('任务通知 {{status}}'); await titleInput.press('Tab');
   await page.waitForFunction(() => window.__getAppSettings().notifications.robot.template.title === '任务通知 {{status}}');
 
-  // Re-enter every connection page: native DOM refs must survive conditional mounting.
+  // Re-enter every connection/remote page: native DOM refs must survive conditional mounting.
   for (const query of ['', '?deviceCase=paired']) {
-    await go(query); await button('连接接入').click();
+    await go(query);
     for (let cycle = 0; cycle < 3; cycle += 1) {
-      for (const label of ['远程设备', '本机运行时', '活动接入', '远程设备']) {
+      await button('远程控制').click();
+      await page.getByText(query ? 'QA Phone' : '还没有已配对设备', { exact: true }).waitFor();
+      await fits(`devices-${query ? 'paired' : 'empty'}-${cycle}`);
+      await button('智能体').click();
+      for (const label of ['本机运行时', '活动接入']) {
         const tab = page.getByRole('tab', { name: label, exact: true });
         await tab.click();
         assert.equal(await tab.getAttribute('aria-selected'), 'true');
-        if (label === '远程设备') {
-          await page.getByText(query ? 'QA Phone' : '还没有已配对设备', { exact: true }).waitFor();
-          await fits(`devices-${query ? 'paired' : 'empty'}-${cycle}`);
-        }
         if (label === '本机运行时') await button('添加自定义 Provider').waitFor();
       }
-      await button('设置').click(); await button('返回主界面').click(); await button('连接接入').click();
+      await button('设置').click(); await button('返回主界面').click();
     }
-    await button('返回主界面').click();
-    await page.getByRole('region', { name: 'AgentHub', exact: true }).waitFor();
+    await page.getByRole('tab', { name: '任务与验收', exact: true }).waitFor();
   }
-  await go(); await button('连接接入').click();
+  await go(); await button('智能体').click();
   const firstTab = page.getByRole('tab', { name: '活动接入', exact: true });
   await firstTab.focus(); await page.keyboard.press('End');
-  const devicesTab = page.getByRole('tab', { name: '远程设备', exact: true });
-  assert.equal(await devicesTab.getAttribute('aria-selected'), 'true');
-  assert.equal(await devicesTab.evaluate(el => el === document.activeElement), true);
-  assert.equal(await devicesTab.getAttribute('aria-controls'), 'connection-panel');
+  const runtimesTab = page.getByRole('tab', { name: '本机运行时', exact: true });
+  assert.equal(await runtimesTab.getAttribute('aria-selected'), 'true');
+  assert.equal(await runtimesTab.evaluate(el => el === document.activeElement), true);
+  assert.equal(await runtimesTab.getAttribute('aria-controls'), 'connection-panel');
+  await button('远程控制').click();
   const add = button('添加设备'); await add.click();
   const dialog = page.getByRole('dialog', { name: '添加设备', exact: true });
   await dialog.getByAltText('设备配对二维码').waitFor();
@@ -114,7 +114,7 @@ try {
 
   // Keep the upstream workbench route, and test the legacy history component in isolation.
   await button('返回主界面').click();
-  await page.getByRole('region', { name: 'AgentHub', exact: true }).waitFor();
+  await page.getByRole('tab', { name: '任务与验收', exact: true }).waitFor();
   await page.goto('http://127.0.0.1:1449/frontend/qa/main-window.html?uiHistory');
   const history = page.getByRole('dialog', { name: '抽取历史', exact: true });
   await history.waitFor();
