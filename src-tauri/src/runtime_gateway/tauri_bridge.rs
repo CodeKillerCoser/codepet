@@ -316,7 +316,7 @@ impl ProviderHostState {
         // different plugin's initial read before it can even begin.
         let ids = manager.snapshots().await.into_iter()
             .filter(|snapshot| snapshot.catalog.enabled && matches!(snapshot.catalog.plugin_id.as_str(),
-                "dev.codepet.codex" | "dev.codepet.claude" | "dev.codepet.opencode"))
+                "dev.codepet.codex" | "dev.codepet.claude" | "dev.codepet.opencode" | "dev.codepet.agy.hub"))
             .map(|snapshot| snapshot.catalog.plugin_id).collect();
         let outcomes = manager.refresh_runtime_inventories(ids).await;
         let mut views = self.runtime_views().await;
@@ -551,7 +551,7 @@ fn provider_catalog_config(
     additional_directories: &[String],
 ) -> PluginCatalogConfig {
     let mut catalog_config = PluginCatalogConfig::for_data_directory(data_directory)
-        .with_directory(bundled_provider_directory);
+        .with_bundled_directory(bundled_provider_directory);
     for directory in additional_directories {
         let directory = directory.trim();
         if !directory.is_empty() {
@@ -959,21 +959,22 @@ mod tests {
     }
 
     #[test]
-    fn catalog_discovers_all_three_providers_from_the_bundled_directory() {
+    fn catalog_discovers_all_four_providers_from_the_bundled_directory() {
         let directory = tempfile::tempdir().unwrap();
         let data_directory = directory.path().join("data");
         let bundled_directory = directory.path().join("bundled/provider-plugins");
-        for (name, plugin_id) in [
-            ("codex", "dev.codepet.codex"),
-            ("opencode", "dev.codepet.opencode"),
-            ("claude", "dev.codepet.claude"),
+        for (name, plugin_id, transport) in [
+            ("codex", "dev.codepet.codex", "stdio-codepet-mux-v1"),
+            ("opencode", "dev.codepet.opencode", "stdio-codepet-mux-v1"),
+            ("claude", "dev.codepet.claude", "stdio-codepet-mux-v1"),
+            ("agy-hub", "dev.codepet.agy.hub", "stdio-jsonrpc-v1"),
         ] {
             let provider_directory = bundled_directory.join(name);
             std::fs::create_dir_all(&provider_directory).unwrap();
             std::fs::write(
                 provider_directory.join("codepet-provider.json"),
                 serde_json::to_vec(&serde_json::json!({
-                    "manifestVersion": 2, "transport":"stdio-codepet-mux-v1",
+                    "manifestVersion": 2, "transport": transport,
                     "pluginId": plugin_id,
                     "displayName": name,
                     "icon":"https://example.com/provider.png",
@@ -991,13 +992,36 @@ mod tests {
             )
             .unwrap();
         }
+        // Simulate an older externally-imported copy of agy-hub in versions/providers.
+        let legacy_agy_hub = data_directory.join("versions/providers/dev.codepet.agy.hub");
+        std::fs::create_dir_all(&legacy_agy_hub).unwrap();
+        std::fs::write(
+            legacy_agy_hub.join("codepet-provider.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "manifestVersion": 2, "transport": "stdio-jsonrpc-v1",
+                "pluginId": "dev.codepet.agy.hub",
+                "displayName": "Antigravity Hub (Old)",
+                "icon":"https://example.com/provider.png",
+                "command": "./bin/codepet-provider-agy-hub",
+                "enabled": true,
+                "instances": [{
+                    "instanceId": "agy-hub",
+                    "instanceKind": "agy-hub",
+                    "displayName": "Antigravity Hub",
+                    "settings": {},
+                    "enabled": true
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
 
         let catalog = PluginCatalog::discover(provider_catalog_config(
             &data_directory,
             &bundled_directory,
             &[],
         ));
-        assert!(catalog.diagnostics().is_empty());
+        assert!(catalog.diagnostics().is_empty(), "{:?}", catalog.diagnostics());
         let registry = ProviderInstanceRegistry::open(
             directory.path().join("instances.json"),
             "device-bundled-catalog".to_string(),
@@ -1013,6 +1037,7 @@ mod tests {
         assert_eq!(
             plugin_ids,
             [
+                "dev.codepet.agy.hub",
                 "dev.codepet.claude",
                 "dev.codepet.codex",
                 "dev.codepet.opencode"

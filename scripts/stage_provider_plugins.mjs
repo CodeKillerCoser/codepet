@@ -25,6 +25,14 @@ export const PROVIDERS = Object.freeze([
     pluginId: "dev.codepet.claude",
     icon: "https://cdn.prod.website-files.com/6889473510b50328dbb70ae6/68c33859cc6cd903686c66a2_apple-touch-icon.png",
   },
+  {
+    name: "agy-hub",
+    packageName: "codepet-provider-agy-hub",
+    pluginId: "dev.codepet.agy.hub",
+    icon: "https://antigravity.google/favicon.ico",
+    kind: "go",
+    sourceDir: "plugins/agy-hub",
+  },
 ]);
 
 export const SDK_GENERATOR = Object.freeze({
@@ -33,6 +41,9 @@ export const SDK_GENERATOR = Object.freeze({
 });
 
 export const TASK_MCP = Object.freeze({ name: "task-mcp", packageName: "codepet-task-mcp" });
+const CARGO_PROVIDERS = PROVIDERS.filter((provider) => provider.kind !== "go");
+const GO_PROVIDERS = PROVIDERS.filter((provider) => provider.kind === "go");
+const CARGO_BUILD_ARTIFACTS = [...CARGO_PROVIDERS, TASK_MCP];
 const BUILD_ARTIFACTS = [...PROVIDERS, TASK_MCP];
 
 const SCRIPT_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
@@ -70,10 +81,10 @@ function binaryFileName(provider, target) {
   return `${provider.packageName}${isWindowsTarget(target) ? ".exe" : ""}`;
 }
 
-function run(command, args, repositoryRoot) {
+function run(command, args, workingDirectory, extraEnv) {
   const result = spawnSync(command, args, {
-    cwd: repositoryRoot,
-    env: process.env,
+    cwd: workingDirectory,
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
     stdio: "inherit",
   });
   if (result.error) {
@@ -96,15 +107,57 @@ export function providerCargoBuildArguments(repositoryRoot, target, profile = "r
   if (target) {
     args.push("--target", target);
   }
-  for (const provider of BUILD_ARTIFACTS) {
+  for (const provider of CARGO_BUILD_ARTIFACTS) {
     args.push("--package", provider.packageName, "--bin", provider.packageName);
   }
+  return args;
+}
+
+export function goTargetEnvironment(target) {
+  if (!target) return { CGO_ENABLED: "0" };
+  const targets = new Map([
+    ["aarch64-apple-darwin", { GOOS: "darwin", GOARCH: "arm64" }],
+    ["x86_64-apple-darwin", { GOOS: "darwin", GOARCH: "amd64" }],
+    ["x86_64-pc-windows-msvc", { GOOS: "windows", GOARCH: "amd64" }],
+    ["x86_64-pc-windows-gnu", { GOOS: "windows", GOARCH: "amd64" }],
+    ["aarch64-pc-windows-msvc", { GOOS: "windows", GOARCH: "arm64" }],
+    ["x86_64-unknown-linux-gnu", { GOOS: "linux", GOARCH: "amd64" }],
+    ["aarch64-unknown-linux-gnu", { GOOS: "linux", GOARCH: "arm64" }],
+  ]);
+  const resolved = targets.get(target);
+  if (!resolved) {
+    throw new Error(`Go provider build target is not mapped: ${target}`);
+  }
+  return { CGO_ENABLED: "0", ...resolved };
+}
+
+export function goProviderBuildArguments(output, profile = "release") {
+  const args = ["build", "-trimpath"];
+  if (profile === "release") {
+    args.push("-ldflags=-s -w");
+  }
+  args.push("-o", output, ".");
   return args;
 }
 
 function cargoBuild(repositoryRoot, target, profile) {
   const args = providerCargoBuildArguments(repositoryRoot, target, profile);
   run(process.env.CARGO || "cargo", args, repositoryRoot);
+}
+
+async function goBuild(repositoryRoot, target, profile) {
+  const goExecutable = process.env.GO || "go";
+  const env = goTargetEnvironment(target);
+  for (const provider of GO_PROVIDERS) {
+    const output = builtBinaryPath(repositoryRoot, provider, target, profile);
+    await mkdir(path.dirname(output), { recursive: true });
+    run(
+      goExecutable,
+      goProviderBuildArguments(output, profile),
+      path.join(repositoryRoot, provider.sourceDir),
+      env,
+    );
+  }
 }
 
 function bunTarget(target) {
@@ -175,6 +228,7 @@ async function buildProviderBinaries(repositoryRoot, target, profile) {
     const architectureTargets = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
     for (const architectureTarget of architectureTargets) {
       cargoBuild(repositoryRoot, architectureTarget, profile);
+      await goBuild(repositoryRoot, architectureTarget, profile);
     }
     const universalDirectory = path.join(
       path.resolve(repositoryRoot, process.env.CARGO_TARGET_DIR || "crates/target"),
@@ -198,6 +252,7 @@ async function buildProviderBinaries(repositoryRoot, target, profile) {
   }
 
   cargoBuild(repositoryRoot, target, profile);
+  await goBuild(repositoryRoot, target, profile);
   const binaries = new Map(
     BUILD_ARTIFACTS.map((artifact) => [
       artifact.name,
@@ -222,13 +277,15 @@ export async function stageProviderPlugins({
   }
 
   for (const provider of PROVIDERS) {
-    const sourceManifest = path.join(
-      resolvedRepositoryRoot,
-      "crates",
-      "providers",
-      provider.packageName,
-      "codepet-provider.json",
-    );
+    const sourceManifest = provider.sourceDir
+      ? path.join(resolvedRepositoryRoot, provider.sourceDir, "codepet-provider.json")
+      : path.join(
+          resolvedRepositoryRoot,
+          "crates",
+          "providers",
+          provider.packageName,
+          "codepet-provider.json",
+        );
     const sourceBinary = binaries.get(provider.name);
     await assertFile(sourceManifest, `${provider.name} Provider manifest`);
     await assertFile(sourceBinary, `${provider.name} Provider binary`);

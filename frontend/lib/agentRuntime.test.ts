@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isBuiltinProvider,
   shouldShowRuntime,
   agentRuntimeSourceLabel,
   agentRuntimeStatusMeta,
@@ -53,9 +54,11 @@ describe("agent runtime UI state", () => {
 describe("runtime list visibility", () => {
   const missing = (providerId: string) => runtime({ providerId, status: "unavailable", resolvedExecutable: null, diagnostic: { code: "runtime-not-found", message: "not installed" } });
   it("hides each bundled provider only after confirmed absence", () => {
-    for (const id of ["dev.codepet.codex", "dev.codepet.claude", "dev.codepet.opencode"]) {
+    for (const id of ["dev.codepet.codex", "dev.codepet.claude", "dev.codepet.opencode", "dev.codepet.agy.hub"]) {
+      expect(isBuiltinProvider(id)).toBe(true);
       expect(shouldShowRuntime(missing(id))).toBe(false);
       expect(shouldShowRuntime({ ...missing(id), status: "loading" })).toBe(true);
+      expect(shouldShowRuntime({ ...missing(id), status: "not-required" })).toBe(true);
       expect(shouldShowRuntime({ ...missing(id), resolvedExecutable: "/tools/codex" })).toBe(true);
     }
   });

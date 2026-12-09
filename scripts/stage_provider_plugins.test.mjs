@@ -8,6 +8,8 @@ import {
   PROVIDERS,
   SDK_GENERATOR,
   TASK_MCP,
+  goProviderBuildArguments,
+  goTargetEnvironment,
   providerCargoBuildArguments,
   resolveBunExecutable,
   sdkGeneratorBuildArguments,
@@ -16,19 +18,45 @@ import {
   stageTaskMcpResources,
 } from "./stage_provider_plugins.mjs";
 
-test("Provider build profile selects the matching Cargo output profile", () => {
+test("Provider build profile selects the matching Cargo and Go output profiles", () => {
   const release = providerCargoBuildArguments("/repository", undefined, "release");
   const debug = providerCargoBuildArguments("/repository", undefined, "debug");
   assert.equal(release.includes("--release"), true);
   assert.equal(debug.includes("--release"), false);
   for (const provider of PROVIDERS) {
-    assert.equal(release.includes(provider.packageName), true);
-    assert.equal(debug.includes(provider.packageName), true);
+    const expectedInCargo = provider.kind !== "go";
+    assert.equal(release.includes(provider.packageName), expectedInCargo);
+    assert.equal(debug.includes(provider.packageName), expectedInCargo);
   }
   assert.equal(release.includes(SDK_GENERATOR.packageName), false);
   assert.equal(debug.includes(SDK_GENERATOR.packageName), false);
   assert.equal(release.includes(TASK_MCP.packageName), true);
   assert.equal(debug.includes(TASK_MCP.packageName), true);
+  assert.deepEqual(goProviderBuildArguments("/output/agy-hub", "release"), [
+    "build",
+    "-trimpath",
+    "-ldflags=-s -w",
+    "-o",
+    "/output/agy-hub",
+    ".",
+  ]);
+  assert.deepEqual(goProviderBuildArguments("/output/agy-hub", "debug"), [
+    "build",
+    "-trimpath",
+    "-o",
+    "/output/agy-hub",
+    ".",
+  ]);
+  assert.deepEqual(goTargetEnvironment("aarch64-apple-darwin"), {
+    CGO_ENABLED: "0",
+    GOOS: "darwin",
+    GOARCH: "arm64",
+  });
+  assert.deepEqual(goTargetEnvironment("x86_64-pc-windows-msvc"), {
+    CGO_ENABLED: "0",
+    GOOS: "windows",
+    GOARCH: "amd64",
+  });
   const bun = sdkGeneratorBuildArguments("/repository", "/output/cp-sdk-gen", "aarch64-apple-darwin");
   assert.deepEqual(bun.slice(0, 2), ["build", path.join("/repository", "tools", "cp-sdk-gen", "cp-sdk-gen.mjs")]);
   assert.equal(bun.includes("bun-darwin-arm64"), true);
@@ -68,7 +96,9 @@ test("staging contains Provider plugins and only the language-neutral extension 
   const root = await mkdtemp(path.join(os.tmpdir(), "codepet-provider-stage-"));
   const binaries = new Map();
   for (const provider of PROVIDERS) {
-    const sourceDirectory = path.join(root, "crates", "providers", provider.packageName);
+    const sourceDirectory = provider.sourceDir
+      ? path.join(root, provider.sourceDir)
+      : path.join(root, "crates", "providers", provider.packageName);
     const binary = path.join(root, "build", provider.packageName);
     await mkdir(sourceDirectory, { recursive: true });
     await mkdir(path.dirname(binary), { recursive: true });
@@ -149,7 +179,7 @@ test("staging contains Provider plugins and only the language-neutral extension 
     });
     assert.deepEqual(
       (await readdir(stagingDirectory)).sort(),
-      ["claude", "codex", "opencode"],
+      ["agy-hub", "claude", "codex", "opencode"],
     );
     for (const provider of PROVIDERS) {
       const providerDirectory = path.join(stagingDirectory, provider.name);

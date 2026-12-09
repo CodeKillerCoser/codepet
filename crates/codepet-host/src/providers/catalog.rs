@@ -21,17 +21,24 @@ use manifest_contract::PluginManifest;
 #[derive(Clone, Debug, Default)]
 pub struct PluginCatalogConfig {
     directories: Vec<PathBuf>,
+    bundled_directories: Vec<PathBuf>,
 }
 
 impl PluginCatalogConfig {
     pub fn for_data_directory(data_directory: impl AsRef<Path>) -> Self {
         Self {
             directories: vec![data_directory.as_ref().join("versions/providers")],
+            bundled_directories: Vec::new(),
         }
     }
 
     pub fn with_directory(mut self, directory: impl Into<PathBuf>) -> Self {
         self.directories.push(directory.into());
+        self
+    }
+
+    pub fn with_bundled_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.bundled_directories.push(directory.into());
         self
     }
 }
@@ -52,29 +59,45 @@ pub struct PluginCatalog {
 
 impl PluginCatalog {
     pub fn discover(config: PluginCatalogConfig) -> Self {
-        let mut candidates = Vec::new();
+        let mut bundled_candidates = Vec::new();
+        let mut user_candidates = Vec::new();
         let mut diagnostics = Vec::new();
 
         let mut discovered_directories = BTreeSet::new();
+        for directory in config.bundled_directories {
+            if discovered_directories.insert(directory.clone()) {
+                discover_directory(&directory, &mut bundled_candidates, &mut diagnostics);
+            }
+        }
         for directory in config.directories {
             if discovered_directories.insert(directory.clone()) {
-                discover_directory(&directory, &mut candidates, &mut diagnostics);
+                discover_directory(&directory, &mut user_candidates, &mut diagnostics);
             }
         }
 
-        candidates.sort_by(|left, right| {
-            left.1
-                .plugin_id
-                .cmp(&right.1.plugin_id)
-                .then_with(|| left.0.cmp(&right.0))
-        });
+        let sort_candidates = |candidates: &mut Vec<(Option<PathBuf>, PluginDescriptor)>| {
+            candidates.sort_by(|left, right| {
+                left.1
+                    .plugin_id
+                    .cmp(&right.1.plugin_id)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+        };
+        sort_candidates(&mut bundled_candidates);
+        sort_candidates(&mut user_candidates);
+
         let mut descriptors = BTreeMap::new();
-        let mut duplicate_ids = BTreeSet::new();
-        for (path, descriptor) in candidates {
+        let mut bundled_ids = BTreeSet::new();
+        let mut bundled_duplicates = BTreeSet::new();
+        for (path, descriptor) in bundled_candidates {
             match validate_descriptor(&descriptor) {
                 Ok(()) => {
-                    if descriptors.insert(descriptor.plugin_id.clone(), descriptor.clone()).is_some() {
-                        duplicate_ids.insert(descriptor.plugin_id.clone());
+                    bundled_ids.insert(descriptor.plugin_id.clone());
+                    if descriptors
+                        .insert(descriptor.plugin_id.clone(), descriptor.clone())
+                        .is_some()
+                    {
+                        bundled_duplicates.insert(descriptor.plugin_id.clone());
                         diagnostics.push(CatalogDiagnostic {
                             code: "duplicate_plugin_id".to_string(),
                             message: format!(
@@ -94,7 +117,44 @@ impl PluginCatalog {
                 }),
             }
         }
-        for duplicate_id in duplicate_ids {
+        for duplicate_id in bundled_duplicates {
+            descriptors.remove(&duplicate_id);
+        }
+
+        let mut user_duplicates = BTreeSet::new();
+        for (path, descriptor) in user_candidates {
+            match validate_descriptor(&descriptor) {
+                Ok(()) => {
+                    // Bundled built-in plugins supersede older externally-imported copies
+                    // with the same pluginId so upgrades never fail with duplicate_plugin_id.
+                    if bundled_ids.contains(&descriptor.plugin_id) {
+                        continue;
+                    }
+                    if descriptors
+                        .insert(descriptor.plugin_id.clone(), descriptor.clone())
+                        .is_some()
+                    {
+                        user_duplicates.insert(descriptor.plugin_id.clone());
+                        diagnostics.push(CatalogDiagnostic {
+                            code: "duplicate_plugin_id".to_string(),
+                            message: format!(
+                                "multiple Provider manifests declare plugin id: {}",
+                                descriptor.plugin_id
+                            ),
+                            path,
+                            plugin_id: Some(descriptor.plugin_id),
+                        });
+                    }
+                }
+                Err(error) => diagnostics.push(CatalogDiagnostic {
+                    code: error.code,
+                    message: error.message,
+                    path,
+                    plugin_id: Some(descriptor.plugin_id),
+                }),
+            }
+        }
+        for duplicate_id in user_duplicates {
             descriptors.remove(&duplicate_id);
         }
 
@@ -466,5 +526,46 @@ mod manifest_v2_tests {
         value["env"] = serde_json::json!({"CODEPET_PROVIDER_PACKAGE_DIRECTORY":"/elsewhere"});
         fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         assert!(PluginCatalog::read_one(&path).is_err());
+    }
+
+    #[test]
+    fn bundled_plugin_supersedes_previously_imported_copy_with_same_id() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let imported_dir = data_dir.join("versions/providers/dev.codepet.agy.hub");
+        let bundled_dir = root.path().join("bundled/provider-plugins/agy-hub");
+        fs::create_dir_all(&imported_dir).unwrap();
+        fs::create_dir_all(&bundled_dir).unwrap();
+        let manifest = |command: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "manifestVersion": 2,
+                "transport": "stdio-jsonrpc-v1",
+                "pluginId": "dev.codepet.agy.hub",
+                "displayName": "Antigravity Hub",
+                "icon": "https://antigravity.google/favicon.ico",
+                "command": command,
+                "enabled": true,
+                "instances": []
+            }))
+            .unwrap()
+        };
+        fs::write(imported_dir.join(PLUGIN_MANIFEST_FILE_NAME), manifest("./bin/old-hub")).unwrap();
+        fs::write(bundled_dir.join("codepet-provider-agy-hub"), b"stub").unwrap();
+        fs::write(bundled_dir.join(PLUGIN_MANIFEST_FILE_NAME), manifest("codepet-provider-agy-hub")).unwrap();
+
+        let catalog = PluginCatalog::discover(
+            PluginCatalogConfig::for_data_directory(&data_dir)
+                .with_bundled_directory(root.path().join("bundled/provider-plugins")),
+        );
+        assert!(catalog.diagnostics().is_empty(), "{:?}", catalog.diagnostics());
+        let entry = catalog.descriptors().find(|d| d.plugin_id == "dev.codepet.agy.hub").unwrap();
+        assert_eq!(
+            PathBuf::from(&entry.env["CODEPET_PROVIDER_PACKAGE_DIRECTORY"]),
+            bundled_dir.canonicalize().unwrap()
+        );
+        assert_eq!(
+            entry.executable,
+            bundled_dir.canonicalize().unwrap().join("codepet-provider-agy-hub")
+        );
     }
 }

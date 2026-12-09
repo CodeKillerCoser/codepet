@@ -40,7 +40,12 @@ export function canRestoreAutomaticDetection(runtime: AgentRuntime): boolean {
 }
 
 export function isBuiltinProvider(providerId: string): boolean {
-  return ["dev.codepet.codex", "dev.codepet.claude", "dev.codepet.opencode"].includes(providerId);
+  return [
+    "dev.codepet.codex",
+    "dev.codepet.claude",
+    "dev.codepet.opencode",
+    "dev.codepet.agy.hub",
+  ].includes(providerId);
 }
 
 /** Hide only confirmed absence; discovery failures and custom providers remain actionable. */
