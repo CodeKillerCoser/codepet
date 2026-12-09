@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -54,7 +53,7 @@ func launchHub(executable string, onClosed func(*hubClient)) (*hubClient, error)
 	h := &hubClient{version: strings.TrimSpace(string(version)), base: "http://127.0.0.1:" + port, token: newID() + newID(), ctx: lifetime, stop: stop, exited: make(chan struct{}), generation: newID(), models: map[string]object{}, summaryReady: make(chan struct{}),
 		http: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 16}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	h.cmd = exec.Command(executable, "--hub", "--hub-port="+port, "--app_data_dir=antigravity")
-	h.cmd.Env = append(os.Environ(), "AGY_ENABLE_HUB=1", "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP=1", "ANTIGRAVITY_SERVER_CSRF_TOKEN="+h.token)
+	h.cmd.Env = append(hubProxyEnvironment(), "AGY_ENABLE_HUB=1", "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP=1", "ANTIGRAVITY_SERVER_CSRF_TOKEN="+h.token)
 	prepareProcess(h.cmd)
 	if err = h.cmd.Start(); err != nil {
 		stop()

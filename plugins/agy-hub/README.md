@@ -6,6 +6,12 @@ Code Pet 的独立 Go 插件，ID 为 `dev.codepet.agy.hub`。每个插件进程
 
 在已登录 Antigravity 的 Mac 上解压与架构匹配的包，在 Code Pet 的「智能体 → 本机运行时 → 添加自定义 Provider」中选择包里的 `codepet-provider.json`。手机上的设备页面选择 **Antigravity Hub**。使用现有 Provider SDK v4；运行时会查找本机的 `agy`，也接受实例设置 `agyExecutable` 指定的绝对路径。
 
+## Mac 主机代理
+
+插件每次启动 Hub 时读取代理配置。若插件进程已有非空的 `HTTP_PROXY`、`HTTPS_PROXY` 或 `ALL_PROXY`（含小写形式），Hub 原样继承。需要显式指定 HTTPS 出口时，使用 `HTTPS_PROXY`。否则插件读取 macOS 当前启用的手动网页代理和安全网页代理，分别传给 Hub。地址和端口取自系统设置，插件到 Hub 的本机 RPC 始终直连。
+
+系统旁路列表中可用域名、IP 和 CIDR 表达的条目会与已有 `NO_PROXY` 合并。macOS 的 `<local>` 简单主机名规则无法在 `NO_PROXY` 中等价表示。自动代理脚本（PAC）、自动发现和仅 SOCKS 的系统配置不自动转换。更换系统代理后重新启动 Hub 实例即可重新读取配置。
+
 ## 数据和权限
 
 - 项目列表和创建使用 Hub 的本地项目接口。列表展示包含本机文件夹的未归档项目。项目内创建的会话携带原生项目 ID。
