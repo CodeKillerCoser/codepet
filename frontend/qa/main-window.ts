@@ -94,6 +94,9 @@ mockIPC((command, raw) => {
       return {supported:true,reason:null,installation:absent?null:{name:'MLX Core',version:'26.9.2',path:'/Applications/MLX Core.app',source:'system'},endpoint:'http://127.0.0.1:11234/v1',job:(window as any).__mlxJob??null};
     }
     if (request.op === "recall-history") return recallHistoryFixture(request);
+    if (request.op === "clear-working-memory") {
+      return { removedTasks: 3, removedRuns: 5, recallCleared: true, externalOwnerActive: false };
+    }
     if (request.op === "recall-graph") {
       const options = new URLSearchParams(location.search);
       if (options.has('graphProgressive')) {

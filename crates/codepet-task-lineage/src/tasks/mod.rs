@@ -49,6 +49,12 @@ pub struct Ledger {
     data: PathBuf,
     lock_wait: Duration,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearReport {
+    pub removed_tasks: usize,
+    pub removed_runs: usize,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Project {
@@ -88,11 +94,11 @@ impl Ledger {
                 .data,
         ))
     }
-    fn store(&self) -> Result<Store> {
+    fn open_store(&self) -> Result<Store> {
         let start = Instant::now();
-        let store = loop {
+        loop {
             match Store::open(&self.root) {
-                Ok(s) => break s,
+                Ok(s) => return Ok(s),
                 Err(e) if e.contains("busy") && start.elapsed() < self.lock_wait => {
                     std::thread::sleep(
                         Duration::from_millis(4)
@@ -101,11 +107,48 @@ impl Ledger {
                 }
                 Err(e) => return Err(e),
             }
-        };
+        }
+    }
+    fn store(&self) -> Result<Store> {
+        let store = self.open_store()?;
         if store.read::<Vec<Project>>("projects.json")?.is_none() {
             migration::import(&store, &self.data)?;
         }
         Ok(store)
+    }
+    /// App-only reset of task records and legacy ledgers; preserves settings, skills, and tokens.
+    pub fn clear(&self) -> Result<ClearReport> {
+        let store = self.open_store()?;
+        let mut removed_tasks = 0usize;
+        let mut removed_runs = 0usize;
+        if let Ok(Some(projects)) = store.read::<Vec<Project>>("projects.json") {
+            for project in projects {
+                if let Ok(tasks) = store.list::<Value>(&format!("projects/{}/tasks", project.id)) {
+                    removed_tasks += tasks.len();
+                    for task in tasks {
+                        removed_runs += task["runs"].as_array().map_or(0, Vec::len);
+                    }
+                }
+            }
+        }
+        for relative in ["projects", "documents", "diffs", "receipts", "maintenance"] {
+            let path = self.root.join(relative);
+            if path.exists() {
+                std::fs::remove_dir_all(&path).map_err(|error| error.to_string())?;
+            }
+        }
+        let tasks_root = self.data.join("tasks");
+        for legacy in ["v3", "v2", "v1"] {
+            let path = tasks_root.join(legacy);
+            if path.exists() {
+                std::fs::remove_dir_all(&path).map_err(|error| error.to_string())?;
+            }
+        }
+        store.commit(vec![("projects.json".into(), json!([]))])?;
+        Ok(ClearReport {
+            removed_tasks,
+            removed_runs,
+        })
     }
     fn key(project: &str, task: &str) -> String {
         format!("projects/{project}/tasks/{task}.json")

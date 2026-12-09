@@ -567,3 +567,67 @@ fn completed_task_is_locked_for_agents_until_human_creates_a_fresh_development_r
         before["runs"][0]
     );
 }
+
+#[test]
+fn clear_removes_v4_and_legacy_ledgers_without_reimporting_or_deleting_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = legacy::Ledger::new(dir.path());
+    let legacy_input: legacy_model::SaveInput = serde_json::from_value(json!({
+        "workspace": dir.path(),
+        "title": "旧版任务",
+        "objective": "验证清理不会回迁",
+        "description": "旧背景",
+        "kind": "bug",
+        "plan": {"summary": "旧方案", "criteria": [{"title": "检查", "steps": "操作", "expected": "通过"}]}
+    }))
+    .unwrap();
+    old.save(legacy_input, legacy::Actor::Agent).unwrap();
+
+    let ledger = Ledger::new(dir.path());
+    let created = ledger
+        .create_task(create(dir.path()), Actor::agent("codex").unwrap())
+        .unwrap();
+    assert_eq!(ledger.list().unwrap().len(), 2);
+
+    std::fs::create_dir_all(dir.path().join("tasks/v3")).unwrap();
+    std::fs::write(dir.path().join("tasks/v3/projects.json"), "[]").unwrap();
+    std::fs::create_dir_all(dir.path().join("tasks/v1")).unwrap();
+    std::fs::write(dir.path().join("tasks/mcp-http.token"), "keep-token").unwrap();
+    std::fs::create_dir_all(dir.path().join("tasks/mcp-settings")).unwrap();
+    std::fs::write(
+        dir.path().join("tasks/mcp-settings/instructions.json"),
+        "{}",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("tasks/skills")).unwrap();
+    std::fs::write(dir.path().join("tasks/skills/custom.md"), "keep").unwrap();
+
+    let report = ledger.clear().unwrap();
+    assert_eq!(
+        report,
+        ClearReport {
+            removed_tasks: 2,
+            removed_runs: 2
+        }
+    );
+    assert!(ledger.list().unwrap().is_empty());
+    assert!(ledger.get(&created.task_id).is_err());
+    assert!(!dir.path().join("tasks/v3").exists());
+    assert!(!dir.path().join("tasks/v2").exists());
+    assert!(!dir.path().join("tasks/v1").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("tasks/mcp-http.token")).unwrap(),
+        "keep-token"
+    );
+    assert!(dir
+        .path()
+        .join("tasks/mcp-settings/instructions.json")
+        .is_file());
+    assert!(dir.path().join("tasks/skills/custom.md").is_file());
+
+    let fresh = ledger
+        .create_task(create(dir.path()), Actor::agent("codex").unwrap())
+        .unwrap();
+    assert_eq!(ledger.list().unwrap().len(), 1);
+    assert_eq!(ledger.get(&fresh.task_id).unwrap().runs.len(), 1);
+}

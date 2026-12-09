@@ -514,3 +514,94 @@ async fn real_packaged_cognee() {
         "owner drop must stop the child"
     );
 }
+
+#[tokio::test]
+async fn clear_removes_recall_caches_and_preserves_model_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let recall_root = temp.path().join("tasks/recall");
+    std::fs::create_dir_all(recall_root.join("catalogs/fp")).unwrap();
+    std::fs::write(recall_root.join("catalogs/fp/catalog.sqlite3"), "db").unwrap();
+    std::fs::create_dir_all(recall_root.join("indexes/fp")).unwrap();
+    std::fs::write(recall_root.join("indexes/fp/graph.json"), "{}").unwrap();
+    std::fs::write(recall_root.join("runtime.json"), "{}").unwrap();
+    std::fs::create_dir_all(temp.path().join("model-gateway")).unwrap();
+    std::fs::write(
+        temp.path().join("model-gateway/config.json"),
+        "{\"enabled\":true}",
+    )
+    .unwrap();
+
+    let recall = Recall::shared(&Ledger::new(temp.path()));
+    let report = recall.clear().await.unwrap();
+    assert_eq!(report["cleared"], true);
+    assert_eq!(report["externalOwnerActive"], false);
+    assert!(!recall_root.join("catalogs").exists());
+    assert!(!recall_root.join("indexes").exists());
+    assert!(!recall_root.join("runtime.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("model-gateway/config.json")).unwrap(),
+        "{\"enabled\":true}"
+    );
+}
+
+#[tokio::test]
+async fn clear_requests_external_owner_shutdown_before_deleting_indexes() {
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    let temp = tempfile::tempdir().unwrap();
+    let recall_root = temp.path().join("tasks/recall");
+    std::fs::create_dir_all(recall_root.join("indexes/fp")).unwrap();
+    std::fs::write(recall_root.join("indexes/fp/graph.json"), "{}").unwrap();
+
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(recall_root.join("service.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock_file).unwrap();
+    let lock_holder = Arc::new(Mutex::new(Some(lock_file)));
+    let token = "a".repeat(64);
+    let expected_auth = format!("Bearer {token}");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    std::fs::write(
+        recall_root.join("runtime.json"),
+        serde_json::to_vec(&json!({"protocol": 1, "endpoint": endpoint, "token": token})).unwrap(),
+    )
+    .unwrap();
+
+    let holder = lock_holder.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/shutdown",
+                post(move |headers: HeaderMap| {
+                    let holder = holder.clone();
+                    let expected_auth = expected_auth.clone();
+                    async move {
+                        assert_eq!(
+                            headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok()),
+                            Some(expected_auth.as_str())
+                        );
+                        holder.lock().unwrap().take();
+                        Json(json!({"shuttingDown": true}))
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+
+    let recall = Recall::shared(&Ledger::new(temp.path()));
+    let report = recall.clear().await.unwrap();
+    server.abort();
+    assert_eq!(report["cleared"], true);
+    assert_eq!(report["externalOwnerActive"], false);
+    assert!(!recall_root.join("indexes").exists());
+    assert!(!recall_root.join("runtime.json").exists());
+}

@@ -178,6 +178,112 @@ impl Recall {
         }
         *self.startup.lock().unwrap() = CancellationToken::new();
     }
+    /// Main-window reset of recall indexes, graph cache, and processing history.
+    pub async fn clear(&self) -> Result<Value, String> {
+        let root = self.ledger.data_directory().join("tasks/recall");
+        let sync_root = root.clone();
+        let _sync_lock = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&sync_root).map_err(|e| e.to_string())?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(sync_root.join("sync.lock"))
+                .map_err(|e| e.to_string())?;
+            fs2::FileExt::lock_exclusive(&file).map_err(|e| e.to_string())?;
+            Ok::<_, String>(file)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        self.stop().await;
+
+        let try_service_lock = |dir: PathBuf| async move {
+            tokio::task::spawn_blocking(move || {
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(dir.join("service.lock"))
+                    .map_err(|e| e.to_string())?;
+                match fs2::FileExt::try_lock_exclusive(&file) {
+                    Ok(()) => Ok::<_, String>(Some(file)),
+                    Err(_) => Ok(None),
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        };
+
+        let mut service_lock = try_service_lock(root.clone()).await?;
+        let mut external_owner_active = false;
+        if service_lock.is_none() {
+            if let Some(runtime) = read_runtime(&root) {
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let shutdown = client
+                    .post(format!("{}/shutdown", runtime.endpoint))
+                    .bearer_auth(&runtime.token)
+                    .json(&json!({}))
+                    .send()
+                    .await;
+                if shutdown.as_ref().is_ok_and(|res| res.status().is_success()) {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                    while tokio::time::Instant::now() < deadline {
+                        if let Some(lock) = try_service_lock(root.clone()).await? {
+                            service_lock = Some(lock);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                } else {
+                    // Older external sidecar without /shutdown: sync empty document set so it prunes its catalog.
+                    let _ = client
+                        .post(format!("{}/sync", runtime.endpoint))
+                        .bearer_auth(&runtime.token)
+                        .json(&json!({"documents": []}))
+                        .send()
+                        .await;
+                }
+            }
+            if service_lock.is_none() {
+                external_owner_active = true;
+            }
+        }
+
+        if let Some(lock) = service_lock {
+            let clear_root = root.clone();
+            tokio::task::spawn_blocking(move || {
+                for dir in ["catalogs", "indexes"] {
+                    let path = clear_root.join(dir);
+                    if path.exists() {
+                        std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+                    }
+                }
+                for file in ["runtime.json", "runtime.tmp"] {
+                    let path = clear_root.join(file);
+                    if path.exists() {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+                drop(lock);
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+
+        Ok(json!({
+            "cleared": !external_owner_active,
+            "externalOwnerActive": external_owner_active,
+        }))
+    }
     pub async fn graph(&self) -> Result<Value, String> {
         self.graph_preview(true).await
     }
@@ -377,6 +483,32 @@ fn merge(result: Value, documents: &[Value], workspace: Option<&str>) -> Value {
     let total = rows.len();
     rows.truncate(20);
     json!({"total":total,"truncated":total>20,"runs":rows,"recall":result["recall"]})
+}
+#[derive(serde::Deserialize)]
+struct RuntimeInfo {
+    protocol: u32,
+    endpoint: String,
+    token: String,
+}
+fn read_runtime(root: &Path) -> Option<RuntimeInfo> {
+    let bytes = std::fs::read(root.join("runtime.json")).ok()?;
+    let info: RuntimeInfo = serde_json::from_slice(&bytes).ok()?;
+    let url = reqwest::Url::parse(&info.endpoint).ok()?;
+    if info.protocol != 1
+        || url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || url.port().is_none()
+        || url.path() != "/"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || info.token.len() != 64
+        || !info.token.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(info)
 }
 #[cfg(test)]
 mod tests;

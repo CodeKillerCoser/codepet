@@ -49,6 +49,7 @@
 
   import AppearanceSettings from "./lib/settings/AppearanceSettings.svelte";
   import NotificationSettings from "./lib/settings/NotificationSettings.svelte";
+  import WorkingMemoryCleanup from "./lib/settings/WorkingMemoryCleanup.svelte";
   import { normalizeSettings } from "./lib/settings/model";
 
   const sidePanel = provideSidePanel();
@@ -127,6 +128,7 @@
   let busyRuntime: string | null = null;
   let busyPet = "";
   let busyAppDataDirectory = false;
+  let busyWorkingMemoryCleanup = false;
   let appDataRestartPending = false;
   let busyLaunchAtLogin = false;
   let busyRobotChannel = "";
@@ -1281,6 +1283,12 @@
               <span class="path">{petLibrary?.dataDirectory ?? settings.petLibrary.dataDirectory ?? "正在读取路径…"}</span>
               <Button disabled={busyPet === "directory"} onclick={choosePetDataDirectory}>修改</Button>
             </SettingsRow>
+            <WorkingMemoryCleanup
+              bind:busy={busyWorkingMemoryCleanup}
+              onCleared={() => {
+                graphRevision++;
+              }}
+            />
           </div></section>
 
       </div>
@@ -1293,7 +1301,7 @@
     {:else if tab === "about"}
       <AboutSettings checking={!!updateCheckMode || updateInstallBusy} message={updateMessage} error={updateError} ignoredVersion={settings?.updates.ignoredVersion ?? null} onCheck={() => checkForUpdates("manual")}
         reloaded={resourceReloaded} onExtraction={() => navigation.navigate("extraction")}
-        reloadBlocked={!!(pendingSettingsSaves || appearancePending || busyRuntime || busyPet || busyAppDataDirectory || busyLaunchAtLogin || busyRobotChannel || updateInstallBusy || availableUpdate || pairDeviceDialogOpen)} />
+        reloadBlocked={!!(pendingSettingsSaves || appearancePending || busyRuntime || busyPet || busyAppDataDirectory || busyWorkingMemoryCleanup || busyLaunchAtLogin || busyRobotChannel || updateInstallBusy || availableUpdate || pairDeviceDialogOpen)} />
     {:else if tab === "events"}
       <p class="section-description">事件日志：查看活动来源与运行时事件，排查接入问题。</p>
       <EventJournal />

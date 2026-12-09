@@ -265,6 +265,16 @@ def main():
                         result = service.history(body)
                     elif self.path == "/graph":
                         result = service.graph(body)
+                    elif self.path == "/shutdown":
+                        raw = json.dumps({"shuttingDown": True}, ensure_ascii=False).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        self.wfile.flush()
+                        threading.Timer(0.05, lambda: os._exit(0)).start()
+                        return
                     else:
                         self.send_error(404)
                         return

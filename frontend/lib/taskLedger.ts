@@ -18,9 +18,11 @@ export interface TaskRun{id:string;title:string;kind:TaskKind;goal:string;soluti
 export interface TaskSummary{status:RunStatus;runCounts:{total:number;inProgress:number;readyForDelivery:number;published:number;closed:number};manuallyCompleted:boolean}
 export interface Task{summary:TaskSummary;schemaVersion:number;id:string;title:string;description:string;projectId:string;projectName:string;createdBy:string;createdAt:number;runs:TaskRun[];revision:number;updatedAt:number}
 export interface Receipt{taskId:string;runId:string;revision:number;planRevision:number;criterionIds:string[];status:RunStatus;createdBy:string}
+export interface WorkingMemoryClearResult{removedTasks:number;removedRuns:number;recallCleared:boolean;externalOwnerActive:boolean}
 export const currentRun=(task:Task)=>task.runs.at(-1)!;
 export const taskStatus=(task:Task)=>statuses[task.summary.status];
 export const taskRequest=<T=unknown>(op:string,args:Record<string,unknown>={})=>invoke<T>('task_ledger_request',{request:{op,...args}});
+export const clearWorkingMemory=()=>taskRequest<WorkingMemoryClearResult>('clear-working-memory');
 export function latestResult(run:TaskRun,criterion:Criterion,stage:Scope):{result:TestResult;evidence?:string;actor?:string;agent?:string}{
   const matching=run.validationPlan.records.filter(v=>v.planRevision===run.validationPlan.revision&&v.stage===stage),latest=matching.at(-1);
   if(latest)for(const record of matching.filter(v=>v.target===latest.target&&v.environment===latest.environment).reverse()){const result=record.results.find(r=>r.criterionId===criterion.id);if(result)return {...result,actor:record.actor,agent:record.agent};}

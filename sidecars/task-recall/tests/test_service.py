@@ -127,7 +127,12 @@ class ServiceTests(unittest.TestCase):
                 self.assertTrue(next_info["owned"])
                 info = next_info
                 self.assertEqual(request("/query",{"query":"侧栏"})["hits"][0]["runId"],doc["runId"])
-                restarted.stdin.close(); restarted.wait(timeout=5)
+                with self.assertRaises(HTTPError) as caught:
+                    request("/shutdown", {}, headers={"Authorization":"Bearer wrong"})
+                self.assertEqual(caught.exception.code, 401)
+                self.assertEqual(request("/shutdown", {}), {"shuttingDown": True})
+                restarted.wait(timeout=5)
+                self.assertEqual(restarted.returncode, 0)
             finally:
                 for child in processes:
                     if child.poll() is None:

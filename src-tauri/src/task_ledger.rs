@@ -70,6 +70,19 @@ pub(crate) async fn task_ledger_request(
     if request["op"].as_str() == Some("recall-history") {
         return runtime.recall().history(request.clone()).await;
     }
+    if request["op"].as_str() == Some("clear-working-memory") {
+        let ledger = runtime.ledger();
+        let ledger_report = tauri::async_runtime::spawn_blocking(move || ledger.clear())
+            .await
+            .map_err(|error| error.to_string())??;
+        let recall_report = runtime.recall().clear().await?;
+        return Ok(serde_json::json!({
+            "removedTasks": ledger_report.removed_tasks,
+            "removedRuns": ledger_report.removed_runs,
+            "recallCleared": recall_report["cleared"].as_bool().unwrap_or(false),
+            "externalOwnerActive": recall_report["externalOwnerActive"].as_bool().unwrap_or(false),
+        }));
+    }
     if request["op"].as_str() == Some("setup") {
         let mut config = crate::task_mcp_setup::configuration(
             &app,
