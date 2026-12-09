@@ -18,29 +18,32 @@ pub async fn main_window_toolbar_anchor(
     }
     #[cfg(target_os = "macos")]
     {
-        use tauri_nspanel::objc2_app_kit::{NSWindow, NSWindowButton};
+        unsafe extern "C" {
+            fn cp_main_window_toolbar_anchor(
+                window: *mut std::ffi::c_void,
+                left: *mut f64,
+                center_y: *mut f64,
+            ) -> bool;
+        }
         let (send, receive) = tokio::sync::oneshot::channel();
         let target = window.clone();
         window
             .run_on_main_thread(move || {
                 let result = (|| {
                     let handle = target.ns_window().map_err(|error| error.to_string())?;
-                    // The window is retained by `target` for this main-thread read.
-                    let native = unsafe { &*(handle as *const NSWindow) };
-                    let content = native.contentView().ok_or("Missing window content view")?;
-                    let button = native
-                        .standardWindowButton(NSWindowButton::ZoomButton)
-                        .ok_or("Missing native window controls")?;
-                    let rect = button.convertRect_toView(button.bounds(), Some(&content));
-                    let center_y = if content.isFlipped() {
-                        rect.origin.y + rect.size.height / 2.0
-                    } else {
-                        content.bounds().size.height - rect.origin.y - rect.size.height / 2.0
+                    let mut anchor = ToolbarAnchor {
+                        left: 0.0,
+                        center_y: 0.0,
                     };
-                    Ok(Some(ToolbarAnchor {
-                        left: rect.origin.x + rect.size.width + 12.0,
-                        center_y,
-                    }))
+                    // `target` holds this window for the synchronous main-thread read.
+                    let available = unsafe {
+                        cp_main_window_toolbar_anchor(
+                            handle,
+                            &mut anchor.left,
+                            &mut anchor.center_y,
+                        )
+                    };
+                    Ok(available.then_some(anchor))
                 })();
                 let _ = send.send(result);
             })
