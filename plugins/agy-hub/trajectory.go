@@ -249,7 +249,10 @@ func (p *provider) observeTurn(ctx context.Context, c *conversation, t *activeTu
 }
 func (h *hubClient) message(sid, id, text, model string) object {
 	req := object{"cascadeId": sid, "clientMessageId": id, "items": []any{object{"text": text}}, "propagateError": true}
-	if m := h.models[model]; m != nil {
+	h.modelsMu.RLock()
+	m := h.models[model]
+	h.modelsMu.RUnlock()
+	if m != nil {
 		req["cascadeConfig"] = object{"plannerConfig": object{"requestedModel": m}}
 	}
 	return req

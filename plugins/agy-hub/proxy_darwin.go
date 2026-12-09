@@ -26,7 +26,27 @@ func hubProxyEnvironment() []string {
 	if err != nil {
 		return env
 	}
-	return append(env, manualProxyEnv(string(settings), os.Getenv("NO_PROXY"), os.Getenv("no_proxy"))...)
+	return withProxyEnv(env, manualProxyEnv(string(settings), os.Getenv("NO_PROXY"), os.Getenv("no_proxy")))
+}
+
+func withProxyEnv(base, overrides []string) []string {
+	if len(overrides) == 0 {
+		return base
+	}
+	keys := map[string]bool{}
+	for _, entry := range overrides {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			keys[k] = true
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		if k, _, ok := strings.Cut(entry, "="); ok && keys[k] {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, overrides...)
 }
 
 func manualProxyEnv(settings, upperBypass, lowerBypass string) []string {
@@ -70,6 +90,14 @@ func manualProxyEnv(settings, upperBypass, lowerBypass string) []string {
 		proxy := url.URL{Scheme: "http", Host: net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))}
 		key := scheme + "_PROXY"
 		env = append(env, key+"="+proxy.String(), strings.ToLower(key)+"="+proxy.String())
+	}
+	if len(env) == 0 {
+		host := values["SOCKSProxy"]
+		port, err := strconv.Atoi(values["SOCKSPort"])
+		if values["SOCKSEnable"] == "1" && host != "" && err == nil && port >= 1 && port <= 65535 {
+			proxy := url.URL{Scheme: "socks5", Host: net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))}
+			env = append(env, "ALL_PROXY="+proxy.String(), "all_proxy="+proxy.String())
+		}
 	}
 	if len(env) == 0 {
 		return nil

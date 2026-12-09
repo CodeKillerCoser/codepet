@@ -77,6 +77,7 @@ func (h *hubClient) capabilities() (object, error) {
 	}
 	def := obj(obj(r["defaultOverrideModelConfig"])["modelOrAlias"])
 	models := []any{}
+	nextModels := map[string]object{}
 	defaultID := ""
 	for _, raw := range array(r["clientModelConfigs"]) {
 		v := obj(raw)
@@ -89,12 +90,15 @@ func (h *hubClient) capabilities() (object, error) {
 		if label == "" {
 			label = id
 		}
-		h.models[id] = m
+		nextModels[id] = m
 		models = append(models, object{"id": id, "displayName": label})
 		if digest(m) == digest(def) {
 			defaultID = id
 		}
 	}
+	h.modelsMu.Lock()
+	h.models = nextModels
+	h.modelsMu.Unlock()
 	if len(models) > 0 {
 		catalog := object{"kind": "flat", "models": models}
 		if defaultID != "" {
@@ -105,4 +109,9 @@ func (h *hubClient) capabilities() (object, error) {
 	cap := object{"methods": []any{"project.list", "project.get", "project.create", "conversation.create", "conversation.get", "conversation.list", "conversation.search", "conversation.active.list", "conversation.unread.list", "conversation.markRead", "conversation.releaseInteraction", "turn.start", "turn.interrupt", "turn.steer", "approval.resolve"}, "extensions": []any{}, "turnSend": selection, "conversationCreate": object{"supportsTitle": true, "selection": selection, "workspaceMode": object{"options": []any{object{"id": "local", "displayName": "Local folder"}}, "defaultId": "local"}}, "conversationListQuery": object{"updatedAfter": true, "ids": true, "orderedIds": true}}
 	cap["revision"] = "agy-hub-" + digest(cap)[:20]
 	return cap, nil
+}
+
+func capabilitiesIncomplete(cap object) bool {
+	turnSend := obj(cap["turnSend"])
+	return len(obj(turnSend["modelCatalog"])) == 0 || len(obj(turnSend["accessMode"])) == 0
 }

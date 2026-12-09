@@ -37,7 +37,7 @@ func (p *provider) startInstance(params object) (object, error) {
 		var executable string
 		executable, e = resolveAgy(configured)
 		if e == nil {
-			a, e = launchHub(executable, p.onClosed)
+			a, e = launchHub(executable, appDataDirIDE, p.onClosed)
 		}
 		if e == nil {
 			p.mu.Lock()
@@ -83,6 +83,8 @@ func (p *provider) startInstance(params object) (object, error) {
 func (p *provider) stopInstance(params object, destroy bool) (object, error) {
 	p.lifecycle.Lock()
 	defer p.lifecycle.Unlock()
+	p.cliMu.Lock()
+	defer p.cliMu.Unlock()
 	route := obj(params["route"])
 	p.mu.Lock()
 	i, e := p.instanceLocked(route)
@@ -92,6 +94,7 @@ func (p *provider) stopInstance(params object, destroy bool) (object, error) {
 	}
 	i.value["status"] = "stopped"
 	a := p.client
+	cli := p.cliClient
 	needsClose := true
 	type cancellation struct {
 		sid    string
@@ -111,6 +114,7 @@ func (p *provider) stopInstance(params object, destroy bool) (object, error) {
 	}
 	if needsClose {
 		p.client = nil
+		p.cliClient = nil
 	}
 	p.emit("event.instanceStatusChanged", object{"instance": i.value})
 	v := clone(i.value)
@@ -118,15 +122,20 @@ func (p *provider) stopInstance(params object, destroy bool) (object, error) {
 		delete(p.instances, routeKey(route))
 	}
 	p.mu.Unlock()
-	if a != nil {
-		if needsClose {
+	if needsClose {
+		if a != nil {
 			a.close()
-		} else {
-			for _, cancel := range cancels {
-				cancel.active.sendMu.Lock()
-				_ = a.cancelTurn(cancel.sid)
-				cancel.active.sendMu.Unlock()
+		}
+		if cli != nil {
+			cli.close()
+		}
+	} else {
+		for _, cancel := range cancels {
+			cancel.active.sendMu.Lock()
+			if cancel.active.client != nil {
+				_ = cancel.active.client.cancelTurn(cancel.sid)
 			}
+			cancel.active.sendMu.Unlock()
 		}
 	}
 	returnVal := object{"instance": v}
@@ -146,6 +155,9 @@ func (p *provider) onClosed(a *hubClient) {
 			c.Loaded = ""
 		}
 	}
+	if p.cliClient == a {
+		p.cliClient = nil
+	}
 	if p.client == a {
 		p.client = nil
 		for _, i := range p.instances {
@@ -161,6 +173,8 @@ func normalizeSelection(cap, input, previous object) (object, error) {
 	if out == nil {
 		out = object{}
 	}
+	_, explicitAccess := input["accessModeId"]
+	_, explicitModel := input["model"]
 	for k, v := range input {
 		switch k {
 		case "accessModeId", "model":
@@ -183,11 +197,18 @@ func normalizeSelection(cap, input, previous object) (object, error) {
 			}
 		}
 		if !found {
-			return nil, invalid("unsupported permission mode: " + id)
+			if explicitAccess {
+				return nil, invalid("unsupported permission mode: " + id)
+			}
+			delete(out, "accessModeId")
+		} else {
+			out["accessModeId"] = id
 		}
-		out["accessModeId"] = id
 	} else if len(access) == 0 && out["accessModeId"] != nil {
-		return nil, invalid("permission selection unavailable")
+		if explicitAccess {
+			return nil, invalid("permission selection unavailable")
+		}
+		delete(out, "accessModeId")
 	}
 	models := obj(cap["modelCatalog"])
 	if len(models) > 0 {
@@ -195,19 +216,36 @@ func normalizeSelection(cap, input, previous object) (object, error) {
 		if len(selected) == 0 {
 			selected = clone(obj(models["defaultSelection"]))
 		}
-		found := false
-		for _, v := range array(models["models"]) {
-			m := obj(v)
-			if m["id"] == selected["modelId"] && m["disabled"] != true {
-				found = true
+		validModel := func(sel object) bool {
+			if sel["kind"] != "flat" {
+				return false
 			}
+			for _, v := range array(models["models"]) {
+				m := obj(v)
+				if m["id"] == sel["modelId"] && m["disabled"] != true {
+					return true
+				}
+			}
+			return false
 		}
-		if selected["kind"] != "flat" || !found {
-			return nil, invalid("unsupported model selection")
+		if !validModel(selected) {
+			if explicitModel {
+				return nil, invalid("unsupported model selection")
+			}
+			fallback := clone(obj(models["defaultSelection"]))
+			if validModel(fallback) {
+				out["model"] = fallback
+			} else {
+				delete(out, "model")
+			}
+		} else {
+			out["model"] = selected
 		}
-		out["model"] = selected
 	} else if out["model"] != nil {
-		return nil, invalid("model selection unavailable")
+		if explicitModel {
+			return nil, invalid("model selection unavailable")
+		}
+		delete(out, "model")
 	}
 	return out, nil
 }
@@ -350,7 +388,7 @@ func (p *provider) createConversation(params object) (object, error) {
 	if m := obj(selection["model"]); len(m) > 0 {
 		value["model"] = m["modelId"]
 	}
-	c := &conversation{Route: clone(route), Value: value, Items: []object{}, Turns: []object{}, Accepted: map[string]acceptedTurn{}, Loaded: a.generation, Native: nativeConversation{ID: sid}, Activity: 1, LocalTitle: params["title"] != nil}
+	c := &conversation{Route: clone(route), Value: value, Items: []object{}, Turns: []object{}, Accepted: map[string]acceptedTurn{}, Loaded: a.generation, Native: nativeConversation{ID: sid, Source: appDataDirIDE}, Activity: 1, LocalTitle: params["title"] != nil}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := conversationKey(route, sid)
@@ -373,19 +411,13 @@ func (p *provider) acquire(params object) (object, error) {
 	}
 	p.mu.Lock()
 	c, e := p.conversationLocked(obj(params["conversation"]))
-	a := p.client
-	if e == nil {
-		i, _ := p.instanceLocked(c.Route)
-		if i.value["status"] != "ready" {
-			e = protocolError("not_ready", "instance is stopped")
-		}
-	}
 	p.mu.Unlock()
 	if e != nil {
 		return nil, e
 	}
-	if a == nil {
-		return nil, protocolError("not_ready", "agy not running")
+	a, e := p.hubForConversation(c)
+	if e != nil {
+		return nil, e
 	}
 	c.op.Lock()
 	defer c.op.Unlock()
@@ -403,6 +435,16 @@ func (p *provider) acquire(params object) (object, error) {
 	}
 	if !reflect.DeepEqual(sel, c.Value["selection"]) {
 		c.Value["selection"] = sel
+		if mode := str(sel["accessModeId"]); mode != "" {
+			c.Value["permissionLevel"] = mode
+		} else {
+			delete(c.Value, "permissionLevel")
+		}
+		if m := obj(sel["model"]); len(m) > 0 {
+			c.Value["model"] = m["modelId"]
+		} else {
+			delete(c.Value, "model")
+		}
 		if e = p.saveLocked(); e != nil {
 			return nil, e
 		}

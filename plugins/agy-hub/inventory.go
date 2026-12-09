@@ -32,17 +32,62 @@ func (p *provider) refreshNative(route object, force bool) error {
 	if e != nil {
 		return e
 	}
+	a.summaryMu.Lock()
+	known := make(map[string]bool, len(summaries)+len(a.ignoredSummaries))
+	for _, n := range summaries {
+		known[n.ID] = true
+	}
+	for id := range a.ignoredSummaries {
+		known[id] = true
+	}
+	a.summaryMu.Unlock()
+	p.mu.Lock()
+	cliRunning := p.cliClient != nil && p.cliClient.ctx.Err() == nil
+	p.mu.Unlock()
+	var cli *hubClient
+	if cliRunning || hasUnseenCLIDiskDBs(known) {
+		if cHub, cliErr := p.ensureCLIHub(route); cliErr == nil && cHub != nil {
+			cli = cHub
+			if cliRows, err := cli.summaries(); err == nil && len(cliRows) > 0 {
+				byID := make(map[string]nativeConversation, len(summaries)+len(cliRows))
+				for _, n := range summaries {
+					byID[n.ID] = n
+				}
+				for _, n := range cliRows {
+					if conversationSourceOnDisk(n.ID) != appDataDirCLI {
+						continue
+					}
+					n.Source = appDataDirCLI
+					prev, exists := byID[n.ID]
+					if !exists || n.UpdatedAt > prev.UpdatedAt || (prev.Title == "" && n.Title != "") || n.Steps > prev.Steps {
+						byID[n.ID] = n
+					}
+				}
+				summaries = make([]nativeConversation, 0, len(byID))
+				for _, n := range byID {
+					summaries = append(summaries, n)
+				}
+			}
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.stopping || p.client != a {
 		return protocolError("not_ready", "Provider stopping")
 	}
+	hasConvRoot := appDataConversationsDir(appDataDirIDE) != ""
 	changed := false
 	seen := map[string]bool{}
 	for _, n := range summaries {
-		seen[n.ID] = true
 		key := conversationKey(route, n.ID)
 		c := p.conversations[key]
+		diskSrc := conversationSourceOnDisk(n.ID)
+		if diskSrc != "" {
+			n.Source = diskSrc
+		} else if hasConvRoot && (c == nil || (c.active == nil && c.Loaded != a.generation && (cli == nil || c.Loaded != cli.generation))) {
+			continue
+		}
+		seen[n.ID] = true
 
 		if c == nil {
 			title := n.Title
@@ -74,7 +119,7 @@ func (p *provider) refreshNative(route object, force bool) error {
 				p.publishActivityLocked(c)
 				p.emit("event.conversationUpserted", object{"conversation": c.Value})
 			}
-		} else if c.Native.Stamp != n.Stamp {
+		} else if c.Native.Stamp != n.Stamp || c.Native.Source != n.Source {
 			old := c.Native
 			c.Native = n
 			if c.active == nil {
@@ -132,6 +177,7 @@ func (p *provider) startInventoryPoll() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		lastError := ""
+		var lastCapCheck time.Time
 		for {
 			select {
 			case <-p.stopPoll:
@@ -144,7 +190,32 @@ func (p *provider) startInventoryPoll() {
 						routes = append(routes, clone(obj(i.value["route"])))
 					}
 				}
+				var refreshClient *hubClient
+				if len(routes) > 0 && p.client != nil && capabilitiesIncomplete(p.capabilities) && time.Since(lastCapCheck) >= 15*time.Second {
+					refreshClient = p.client
+					lastCapCheck = time.Now()
+				}
 				p.mu.Unlock()
+				if refreshClient != nil {
+					if caps, err := refreshClient.capabilities(); err == nil {
+						models := refreshClient.cloneModels()
+						p.mu.Lock()
+						cli := p.cliClient
+						if !p.stopping && p.client == refreshClient && caps["revision"] != p.capabilities["revision"] {
+							p.capabilities = caps
+							for _, i := range p.instances {
+								if i.value["status"] == "ready" {
+									i.value["capabilities"] = caps
+									p.emit("event.instanceStatusChanged", object{"instance": i.value})
+								}
+							}
+						}
+						p.mu.Unlock()
+						if cli != nil {
+							cli.setModels(models)
+						}
+					}
+				}
 				for _, route := range routes {
 					if e := p.refreshNative(route, true); e != nil {
 						if e.Error() != lastError {

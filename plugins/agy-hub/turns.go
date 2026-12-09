@@ -67,8 +67,7 @@ func (p *provider) startTurn(params object) (object, error) {
 		return nil, protocolError("turn_already_active", "conversation already has an active turn")
 	}
 	i, _ := p.instanceLocked(resource)
-	a := p.client
-	if a == nil || i.value["status"] != "ready" {
+	if p.client == nil || i.value["status"] != "ready" {
 		p.mu.Unlock()
 		return nil, protocolError("not_ready", "agy instance is not ready")
 	}
@@ -95,6 +94,10 @@ func (p *provider) startTurn(params object) (object, error) {
 			p.mu.Unlock()
 		}
 	}()
+	a, e := p.hubForConversation(c)
+	if e != nil {
+		return nil, e
+	}
 	if e = p.loadHistory(c, a); e != nil {
 		return nil, e
 	}
@@ -119,7 +122,7 @@ func (p *provider) startTurn(params object) (object, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.client != a || i.value["status"] != "ready" || p.stopping {
+	if (p.client != a && p.cliClient != a) || a.ctx.Err() != nil || i.value["status"] != "ready" || p.stopping {
 		return nil, protocolError("not_ready", "agy generation changed before prompt acceptance")
 	}
 	tid := newID()

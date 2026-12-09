@@ -16,7 +16,7 @@ import (
 )
 
 const pluginID = "dev.codepet.agy.hub"
-const version = "0.1.1"
+const version = "0.1.2"
 
 func newID() string {
 	b := make([]byte, 16)
@@ -96,6 +96,8 @@ type provider struct {
 	instances          map[string]*instance
 	conversations      map[string]*conversation
 	client             *hubClient
+	cliClient          *hubClient
+	cliMu              sync.Mutex
 	capabilities       object
 	ping               object
 	cursorSecret       string
@@ -373,12 +375,19 @@ func (p *provider) shutdown() {
 	p.mu.Unlock()
 	p.lifecycle.Lock()
 	defer p.lifecycle.Unlock()
+	p.cliMu.Lock()
+	defer p.cliMu.Unlock()
 	p.mu.Lock()
 	a := p.client
+	cli := p.cliClient
 	p.client = nil
+	p.cliClient = nil
 	p.mu.Unlock()
 	if a != nil {
 		a.close()
+	}
+	if cli != nil {
+		cli.close()
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -42,6 +42,25 @@ func TestManualProxyEnv(t *testing.T) {
 	if env := manualProxyEnv(settings, "", ""); len(env) != 0 {
 		t.Errorf("disabled or invalid proxy was used: %v", env)
 	}
+	socksOnly := `<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSProxy : 127.0.0.1
+  SOCKSPort : 7897
+}`
+	wantSocks := []string{"ALL_PROXY=socks5://127.0.0.1:7897", "all_proxy=socks5://127.0.0.1:7897",
+		"NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=localhost,127.0.0.1,::1"}
+	if got := manualProxyEnv(socksOnly, "", ""); !slices.Equal(got, wantSocks) {
+		t.Fatalf("socks-only proxy environment: %v", got)
+	}
+	merged := withProxyEnv([]string{"PATH=/usr/bin", "NO_PROXY=localhost", "no_proxy=localhost"}, wantSocks)
+	if slices.Contains(merged, "NO_PROXY=localhost") || slices.Contains(merged, "no_proxy=localhost") {
+		t.Fatalf("duplicate NO_PROXY remained after merge: %v", merged)
+	}
+	if !slices.Contains(merged, "PATH=/usr/bin") || !slices.Contains(merged, "NO_PROXY=localhost,127.0.0.1,::1") {
+		t.Fatalf("unexpected merged env: %v", merged)
+	}
 }
 
 func TestHubKeepsExplicitProxy(t *testing.T) {

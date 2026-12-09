@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -70,18 +71,23 @@ func (h *hubClient) watchSummaries() {
 			defer h.summaryMu.Unlock()
 			if first {
 				h.summaryCache = map[string]nativeConversation{}
+				h.ignoredSummaries = map[string]bool{}
 				first = false
 			}
 			for id, v := range obj(msg["updates"]) {
 				row := obj(v)
 				if obj(row["annotations"])["archived"] == true || row["trajectoryType"] == "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION" {
 					delete(h.summaryCache, id)
+					h.ignoredSummaries[id] = true
 					continue
 				}
+				delete(h.ignoredSummaries, id)
 				h.summaryCache[id] = summary(id, row)
 			}
 			for _, id := range array(msg["deletes"]) {
-				delete(h.summaryCache, str(id))
+				sid := str(id)
+				delete(h.summaryCache, sid)
+				delete(h.ignoredSummaries, sid)
 			}
 			h.summaryErr = nil
 			if !announced {
@@ -106,6 +112,172 @@ func (h *hubClient) watchSummaries() {
 		}
 	}
 }
+func appDataConversationsDir(appDataDir string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	if appDataDir == "" {
+		appDataDir = appDataDirIDE
+	}
+	return filepath.Join(home, ".gemini", appDataDir, "conversations")
+}
+
+func conversationSourceOnDisk(id string) string {
+	if hasLocalConversationFile(appDataConversationsDir(appDataDirIDE), id) {
+		return appDataDirIDE
+	}
+	if hasLocalConversationFile(appDataConversationsDir(appDataDirCLI), id) {
+		return appDataDirCLI
+	}
+	return ""
+}
+
+func hasUnseenCLIDiskDBs(known map[string]bool) bool {
+	dir := appDataConversationsDir(appDataDirCLI)
+	if dir == "" {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".db") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".db")
+		if id != "" && filepath.Base(id) == id && !known[id] {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLocalConversationFile(dir, id string) bool {
+	if dir == "" || id == "" || filepath.Base(id) != id {
+		return false
+	}
+	for _, ext := range []string{".db", ".pb"} {
+		if st, err := os.Stat(filepath.Join(dir, id+ext)); err == nil && !st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func conversationDiskStamp(dir, id string, info os.FileInfo) diskFileStamp {
+	stamp := diskFileStamp{mod: info.ModTime().UnixNano(), size: info.Size()}
+	if wal, err := os.Stat(filepath.Join(dir, id+".db-wal")); err == nil && !wal.IsDir() {
+		stamp.walMod = wal.ModTime().UnixNano()
+		stamp.walSize = wal.Size()
+	}
+	return stamp
+}
+
+// A running `agy --hub` only indexes local conversation databases at startup
+// and does not watch for new databases created by Antigravity IDE. Probing
+// unseen local .db files via LoadTrajectory registers them into the live
+// JetboxSubscribeToSummaries stream without restarting Hub.
+func (h *hubClient) syncDiskConversations() {
+	dir := appDataConversationsDir(h.appDataDir)
+	if dir == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	h.summaryMu.Lock()
+	if h.summaryErr != nil {
+		h.summaryMu.Unlock()
+		return
+	}
+	known := make(map[string]bool, len(h.summaryCache)+len(h.ignoredSummaries))
+	for id := range h.summaryCache {
+		known[id] = true
+	}
+	for id := range h.ignoredSummaries {
+		known[id] = true
+	}
+	h.summaryMu.Unlock()
+
+	h.diskProbeMu.Lock()
+	var missing []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".db") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".db")
+		if id == "" || filepath.Base(id) != id || known[id] {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		stamp := conversationDiskStamp(dir, id, info)
+		if prev, ok := h.diskProbed[id]; ok && prev == stamp {
+			continue
+		}
+		h.diskProbed[id] = stamp
+		missing = append(missing, id)
+	}
+	h.diskProbeMu.Unlock()
+	if len(missing) == 0 {
+		return
+	}
+
+	budget, cancelBudget := context.WithTimeout(h.ctx, 5*time.Second)
+	defer cancelBudget()
+	var loaded []string
+	for _, id := range missing {
+		if budget.Err() != nil {
+			h.diskProbeMu.Lock()
+			delete(h.diskProbed, id)
+			h.diskProbeMu.Unlock()
+			continue
+		}
+		callCtx, cancelCall := context.WithTimeout(budget, 3*time.Second)
+		_, err := h.call(callCtx, "LoadTrajectory", object{"cascadeId": id})
+		cancelCall()
+		if err == nil {
+			loaded = append(loaded, id)
+		}
+	}
+	if len(loaded) == 0 {
+		return
+	}
+	waitUntil := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(waitUntil) {
+		allSeen := true
+		h.summaryMu.Lock()
+		for _, id := range loaded {
+			if _, ok := h.summaryCache[id]; !ok && !h.ignoredSummaries[id] {
+				allSeen = false
+				break
+			}
+		}
+		h.summaryMu.Unlock()
+		if allSeen {
+			return
+		}
+		select {
+		case <-h.ctx.Done():
+			return
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
 func (h *hubClient) summaries() ([]nativeConversation, error) {
 	select {
 	case <-h.ctx.Done():
@@ -114,6 +286,7 @@ func (h *hubClient) summaries() ([]nativeConversation, error) {
 		return nil, errors.New("Hub summary snapshot timed out")
 	case <-h.summaryReady:
 	}
+	h.syncDiskConversations()
 	h.summaryMu.Lock()
 	defer h.summaryMu.Unlock()
 	if h.summaryErr != nil {
@@ -124,6 +297,39 @@ func (h *hubClient) summaries() ([]nativeConversation, error) {
 		rows = append(rows, n)
 	}
 	return rows, nil
+}
+func parseNativeProject(v object) (object, bool, error) {
+	id, name := str(v["id"]), str(v["name"])
+	if id == "" || name == "" || filepath.Base(id) != id {
+		return nil, false, errors.New("invalid native project identity")
+	}
+	if v["archived"] == true {
+		return nil, false, nil
+	}
+	roots := []any{}
+	for _, item := range array(obj(v["projectResources"])["resources"]) {
+		x := obj(item)
+		uri := str(x["folderUri"])
+		if uri == "" {
+			uri = str(obj(x["gitFolder"])["folderUri"])
+		}
+		if path := localPath(uri); path != "" {
+			roots = append(roots, object{"path": path})
+		}
+	}
+	if len(roots) == 0 {
+		return nil, false, nil
+	}
+	updated := millis(v["updatedAt"])
+	var created int64
+	home, _ := os.UserHomeDir()
+	if st, err := os.Stat(filepath.Join(home, ".gemini", "config", "projects", id+".json")); err == nil {
+		created = fileCreatedAt(st)
+		if updated == 0 {
+			updated = st.ModTime().UnixMilli()
+		}
+	}
+	return object{"nativeId": id, "name": name, "roots": roots, "createdAt": created, "updatedAt": updated, "position": 0, "metadata": object{}}, true, nil
 }
 func (h *hubClient) projects() ([]object, error) {
 	res, e := h.short("ListProjects", object{"backend": "BACKEND_TYPE_LOCAL"})
@@ -141,38 +347,13 @@ func (h *hubClient) projects() ([]object, error) {
 			return nil, errors.New("Hub could not read one or more listed projects")
 		}
 		for _, raw := range array(r["projects"]) {
-			v := obj(raw)
-			id, name := str(v["id"]), str(v["name"])
-			if id == "" || name == "" || filepath.Base(id) != id {
-				return nil, errors.New("invalid native project identity")
+			row, ok, err := parseNativeProject(obj(raw))
+			if err != nil {
+				return nil, err
 			}
-			if v["archived"] == true {
-				continue
+			if ok {
+				rows = append(rows, row)
 			}
-			roots := []any{}
-			for _, item := range array(obj(v["projectResources"])["resources"]) {
-				x := obj(item)
-				uri := str(x["folderUri"])
-				if uri == "" {
-					uri = str(obj(x["gitFolder"])["folderUri"])
-				}
-				if path := localPath(uri); path != "" {
-					roots = append(roots, object{"path": path})
-				}
-			}
-			if len(roots) == 0 {
-				continue
-			}
-			updated := millis(v["updatedAt"])
-			var created int64
-			home, _ := os.UserHomeDir()
-			if st, err := os.Stat(filepath.Join(home, ".gemini", "config", "projects", id+".json")); err == nil {
-				created = fileCreatedAt(st)
-				if updated == 0 {
-					updated = st.ModTime().UnixMilli()
-				}
-			}
-			rows = append(rows, object{"nativeId": id, "name": name, "roots": roots, "createdAt": created, "updatedAt": updated, "metadata": object{}})
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool {
@@ -188,13 +369,23 @@ func (h *hubClient) projects() ([]object, error) {
 	return rows, nil
 }
 func (h *hubClient) project(id string) (object, error) {
-	rows, e := h.projects()
+	if id == "" || filepath.Base(id) != id {
+		return nil, protocolError("not_found", "unknown local Hub project")
+	}
+	r, e := h.short("ReadProjects", object{"ids": []string{id}})
 	if e != nil {
 		return nil, e
 	}
-	for _, v := range rows {
-		if v["nativeId"] == id {
-			return v, nil
+	if len(array(r["failedIds"])) > 0 {
+		return nil, protocolError("not_found", "unknown local Hub project")
+	}
+	for _, raw := range array(r["projects"]) {
+		row, ok, err := parseNativeProject(obj(raw))
+		if err != nil {
+			return nil, err
+		}
+		if ok && row["nativeId"] == id {
+			return row, nil
 		}
 	}
 	return nil, protocolError("not_found", "unknown local Hub project")

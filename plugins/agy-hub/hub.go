@@ -20,21 +20,37 @@ import (
 const servicePath = "/exa.language_server_pb.LanguageServerService/"
 const maxHubReply = 64 << 20
 
+const (
+	appDataDirIDE = "antigravity"
+	appDataDirCLI = "antigravity-cli"
+)
+
+type diskFileStamp struct {
+	mod, size, walMod, walSize int64
+}
+
 type hubClient struct {
-	cmd                              *exec.Cmd
-	generation, version, base, token string
-	http                             *http.Client
+	cmd                                          *exec.Cmd
+	generation, version, appDataDir, base, token string
+	http                                         *http.Client
 	ctx                              context.Context
 	stop                             context.CancelFunc
 	exited                           chan struct{}
+	modelsMu                         sync.RWMutex
 	models                           map[string]object
 	summaryMu                        sync.Mutex
 	summaryCache                     map[string]nativeConversation
+	ignoredSummaries                 map[string]bool
 	summaryReady                     chan struct{}
 	summaryErr                       error
+	diskProbeMu                      sync.Mutex
+	diskProbed                       map[string]diskFileStamp
 }
 
-func launchHub(executable string, onClosed func(*hubClient)) (*hubClient, error) {
+func launchHub(executable, appDataDir string, onClosed func(*hubClient)) (*hubClient, error) {
+	if appDataDir == "" {
+		appDataDir = appDataDirIDE
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	version, err := exec.CommandContext(ctx, executable, "--version").Output()
 	cancel()
@@ -50,9 +66,9 @@ func launchHub(executable string, onClosed func(*hubClient)) (*hubClient, error)
 		return nil, err
 	}
 	lifetime, stop := context.WithCancel(context.Background())
-	h := &hubClient{version: strings.TrimSpace(string(version)), base: "http://127.0.0.1:" + port, token: newID() + newID(), ctx: lifetime, stop: stop, exited: make(chan struct{}), generation: newID(), models: map[string]object{}, summaryReady: make(chan struct{}),
+	h := &hubClient{version: strings.TrimSpace(string(version)), appDataDir: appDataDir, base: "http://127.0.0.1:" + port, token: newID() + newID(), ctx: lifetime, stop: stop, exited: make(chan struct{}), generation: newID(), models: map[string]object{}, ignoredSummaries: map[string]bool{}, summaryReady: make(chan struct{}), diskProbed: map[string]diskFileStamp{},
 		http: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 16}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	h.cmd = exec.Command(executable, "--hub", "--hub-port="+port, "--app_data_dir=antigravity")
+	h.cmd = exec.Command(executable, "--hub", "--hub-port="+port, "--app_data_dir="+appDataDir)
 	h.cmd.Env = append(hubProxyEnvironment(), "AGY_ENABLE_HUB=1", "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP=1", "ANTIGRAVITY_SERVER_CSRF_TOKEN="+h.token)
 	prepareProcess(h.cmd)
 	if err = h.cmd.Start(); err != nil {
@@ -217,6 +233,20 @@ func (h *hubClient) cancelTurn(sid string) error {
 	_, e := h.short("CancelCascadeInvocation", object{"cascadeId": sid})
 	return e
 }
+func (h *hubClient) cloneModels() map[string]object {
+	h.modelsMu.RLock()
+	defer h.modelsMu.RUnlock()
+	out := make(map[string]object, len(h.models))
+	for k, v := range h.models {
+		out[k] = clone(v)
+	}
+	return out
+}
+func (h *hubClient) setModels(models map[string]object) {
+	h.modelsMu.Lock()
+	h.models = models
+	h.modelsMu.Unlock()
+}
 func (p *provider) readyHub(route object) (*hubClient, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -228,4 +258,69 @@ func (p *provider) readyHub(route object) (*hubClient, error) {
 		return nil, protocolError("not_ready", "Hub instance is not ready")
 	}
 	return p.client, nil
+}
+func (p *provider) ensureCLIHub(route object) (*hubClient, error) {
+	p.cliMu.Lock()
+	defer p.cliMu.Unlock()
+	p.mu.Lock()
+	i, e := p.instanceLocked(route)
+	if e != nil {
+		p.mu.Unlock()
+		return nil, e
+	}
+	if p.stopping || p.client == nil || i.value["status"] != "ready" {
+		p.mu.Unlock()
+		return nil, protocolError("not_ready", "Hub instance is not ready")
+	}
+	if p.cliClient != nil && p.cliClient.ctx.Err() == nil {
+		cli := p.cliClient
+		p.mu.Unlock()
+		return cli, nil
+	}
+	primary := p.client
+	var executable string
+	if primary.cmd != nil {
+		executable = primary.cmd.Path
+	}
+	p.mu.Unlock()
+	if executable == "" {
+		return nil, protocolError("not_ready", "CLI Hub executable unavailable")
+	}
+	cli, err := launchHub(executable, appDataDirCLI, p.onClosed)
+	if err != nil {
+		return nil, fmt.Errorf("start agy CLI Hub: %w", err)
+	}
+	cli.setModels(primary.cloneModels())
+	p.mu.Lock()
+	if p.stopping || p.client != primary {
+		p.mu.Unlock()
+		cli.close()
+		return nil, protocolError("not_ready", "Hub stopped during CLI startup")
+	}
+	p.cliClient = cli
+	p.mu.Unlock()
+	return cli, nil
+}
+func (p *provider) hubForConversation(c *conversation) (*hubClient, error) {
+	p.mu.Lock()
+	i, e := p.instanceLocked(c.Route)
+	primary := p.client
+	sid := str(obj(c.Value["resource"])["nativeResourceId"])
+	source := c.Native.Source
+	loaded := c.Loaded
+	p.mu.Unlock()
+	if e != nil {
+		return nil, e
+	}
+	if primary == nil || i.value["status"] != "ready" {
+		return nil, protocolError("not_ready", "agy instance is not ready")
+	}
+	if loaded == primary.generation {
+		return primary, nil
+	}
+	diskSrc := conversationSourceOnDisk(sid)
+	if diskSrc == appDataDirCLI || (diskSrc == "" && source == appDataDirCLI) {
+		return p.ensureCLIHub(c.Route)
+	}
+	return primary, nil
 }

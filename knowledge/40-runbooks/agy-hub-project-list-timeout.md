@@ -94,3 +94,32 @@ Google 另为 ACP 服务提供 `agy acp --disable-telemetry`。本机 `agy acp -
 插件在 `launchHub` 创建子进程时检查父进程的显式代理环境；缺省时从 macOS 读取有效的手动 HTTP(S) 代理并合并旁路地址。系统代理切换后重启 Hub 生效。插件与 Hub 的回环 HTTP 客户端仍直接连接。回归检查包括 `go test -race ./...`、`go vet ./...`、Linux/Windows 交叉构建以及 `npm run check:source-size`。
 
 Android 模拟器的候选归档 SHA-256 为 `d378cb542c579a7058b78f4bf319a563910f8b1e0c11db0ead9463ac11c60dd3`。隔离 Host 的 Gateway 首次项目列表用时 3.61 毫秒，创建项目后的刷新为 2.01 毫秒。继续新建会话时，未登录的隔离环境返回 `permission selection unavailable`，手机停留在新建表单。完整验收记录位于 `artifacts/provider-acceptance/494e0b3c03ad44cc/report.json`。候选包尚未部署到现有 Host。
+
+### 2026-12-10 复现与 0.1.2 修复
+
+#### 证据与定位
+
+1. **已安装插件未更新到含代理修复的版本**：本机运行中的 `/Users/wangxin/Library/Application Support/code-pet/versions/providers/dev.codepet.agy.hub/bin/codepet-provider-agy-hub` 仍为 2026-12-01 的 `0.1.1`（SHA-256 `d2f99eb9...`，不含 `scutil`/代理注入逻辑）。`dev.codepet.agy.hub` 是独立导入的自定义 Provider，升级 `Code Pet.app` 不会自动替换它。因此其子进程 `agy --hub` 仍缺少 `HTTP_PROXY`/`HTTPS_PROXY`，`instance.start` 超过 Host 10 秒超时后以空能力（`selection: {}`）就绪，随后项目内 `conversation.create` 经 `h.project -> ListProjects` 卡死 30 秒触发 `Provider conversation.create timed out waiting for stream`，打开旧会话时 `conversation.acquireInteraction` 因持久化 `model`/`accessModeId` 与空能力冲突报错。
+2. **运行中 Hub 无法发现新建的外部 IDE 对话**：对照运行中的 `agy --hub`（`hub_53430.json`）与新启动的同版本 Hub，发现 IDE 在 Hub 启动后新建的 `.db`（如 `9f1a584f-...`、`c2ac9746-...`、`1a40850b-...`）不会出现在既有 `JetboxSubscribeToSummaries` 流中。隔离目录对照实验确认：Hub 启动后向 `~/.gemini/antigravity/conversations/` 放入新 `.db`，2.5 秒后摘要流仍为空；对其调用一次 `LoadTrajectory` 返回 HTTP 200 后，该对话立即进入 `JetboxSubscribeToSummaries`。
+3. **CLI 来源会话位于 `~/.gemini/antigravity-cli` 导致主 Hub 加载返回 HTTP 500**：已安装实例的 88 条摘要中，66 条为通过 `agy` CLI 创建的会话，其 `.db` 位于 `~/.gemini/antigravity-cli/conversations/`。用 `--app_data_dir=antigravity` 启动的单个 Hub 对这些 ID 调用 `LoadTrajectory` 均返回 HTTP 500 `failed to load trajectory`；改用 `--app_data_dir=antigravity-cli` 启动的 Hub 则可正常返回 `200` 并读出完整步骤（例如 `4174731a-...` 含 36 步）。
+
+#### 0.1.2 修复内容
+
+- `plugins/agy-hub/catalog.go` / `inventory.go` / `hub.go` / `lifecycle.go` / `get.go` / `turns.go` / `provider.go`：
+  - **双源发现与按需 CLI Hub 路由**：主 Hub 仍以 `--app_data_dir=antigravity` 启动，承载项目、能力与 IDE/新建会话；新增按需拉起的次级 `cliClient`（`--app_data_dir=antigravity-cli`，共享模型映射与代理配置，随实例停止/关闭一起清理）。
+  - `summaries()` 在流就绪后扫描对应 `app_data_dir` 的 `conversations/*.db`（含 `.db-wal` 变更指纹），对未索引的新增 `.db` 按需调用 `LoadTrajectory` 并等待最多 1.2 秒让 `JetboxSubscribeToSummaries` 推送入缓存。
+  - `refreshNative` 同时接纳 `antigravity` 与 `antigravity-cli` 两个来源的本地会话（并在发现未出现在主摘要中的新 CLI `.db` 时按需拉起 `cliClient` 合并摘要），仅过滤两端磁盘均已不存在的残留条目；`conversation.get`、`conversation.acquireInteraction`、`turn.start` 经 `hubForConversation` 按会话来源自动路由到对应 Hub。
+  - `h.project(id)` 直接调用 `ReadProjects([id])`，不再通过 `ListProjects` 全量枚举，消除 `project.get` 和项目内 `conversation.create` 对 `ListProjects` 的依赖。
+- `plugins/agy-hub/lifecycle.go` / `capabilities.go` / `inventory.go` / `trajectory.go`：
+  - `normalizeSelection` 区分显式请求输入与持久化历史选择：显式传入不可用模型或权限仍返回 `invalid_request`；持久化旧选择失效或冷启动能力为空时自动回退默认或清空，不再阻断 `conversation.acquireInteraction`。
+  - 后台轮询在能力缺省时每 15 秒尝试刷新 `capabilities()` 并同步模型映射到 `cliClient`、`event.instanceStatusChanged`；`hubClient.models` 增加读写锁避免并发数据竞争。
+- `plugins/agy-hub/proxy_darwin.go`：合并覆盖环境变量时去重已有的 `NO_PROXY`/`no_proxy`；仅配置 SOCKS 系统代理时回退注入 `ALL_PROXY=socks5://...`。
+- `plugins/agy-hub/provider.go`：插件版本升级至 `0.1.2`。
+
+#### 验证与剩余限制
+
+- 自动化检查：`cd plugins/agy-hub && go test -race -v ./...`（8 项全通过）、`go vet ./...`、Linux/Windows `CGO_ENABLED=0` 交叉编译、`npm run check:source-size`、`sh plugins/agy-hub/scripts/build.sh`、`python3 plugins/agy-hub/scripts/verify_projects.py`。
+- 剥离全部代理变量模拟 Finder 启动并连接真实登录账号验证：`instance.start` 3.80 秒返回 20 个模型与 4 项权限，子进程注入 `HTTPS_PROXY=http://127.0.0.1:7897`；未打开 CLI 会话前仅运行 1 个子 Hub；`conversation.list` 返回全部 91 条（IDE 25 条 + CLI 66 条）；目标 IDE 对话（`9f1a584f-...`、`c2ac9746-...`）与 CLI 对话（`4174731a-...` 28 项、`295df4bc-...` 10 项）均成功 `acquireInteraction` + `conversation.get`（打开 CLI 会话后按需拉起第 2 个 CLI Hub）。
+- 隔离动态写入测试确认：Hub 运行期间分别向 `antigravity/conversations/` 与 `antigravity-cli/conversations/` 放入新 `.db` 后，双源会话均在下次 `conversation.list` 自动发现并成功获取控制权与历史。
+- Android 模拟器候选包验收（runId `b342369e97614e5e`，归档 SHA-256 `5a81639c953e144ee0455f888071e7e3889d66cd243d691f7ea28ac71844e352`，记录位于 `artifacts/provider-acceptance/b342369e97614e5e/report.json`）：未登录隔离环境下 `pair`、`discover`、`project-list`、`project`、`create` 与 `conversation.resume` 均通过，止步于需要已登录账号的 `send` 阶段。
+- **剩余限制**：原生 `agy --hub` 一旦将某个对话加载进内存后，外部 IDE/CLI 继续写入同一个 `.db` 不会因再次调用 `LoadTrajectory` 而刷新内存副本；已安装桌面端需手动移除旧的 `dev.codepet.agy.hub` 并导入 `0.1.2` 包后生效。
