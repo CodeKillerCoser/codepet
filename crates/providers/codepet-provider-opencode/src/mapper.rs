@@ -399,6 +399,7 @@ impl OpenCodeProtocolMapper {
                     terminal_message_status(message), Some(format!("OpenCode {}", message.kind)))),
             }
         }
+        deduplicate_conversation_items(&mut items);
         items
     }
 
@@ -952,9 +953,61 @@ fn tool_status(state: Option<&serde_json::Value>) -> ConversationItemStatus {
     }
 }
 
+fn conversation_item_native_id(item: &ConversationItem) -> Option<&str> {
+    match item {
+        ConversationItem::MessageConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::ReasoningConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::CommandConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::FileChangeConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::ToolConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::ApprovalConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::UnknownConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::Unrecognized(_) => None,
+    }
+}
+
+fn deduplicate_conversation_items(items: &mut Vec<ConversationItem>) {
+    let mut index_by_id = std::collections::HashMap::<String, usize>::new();
+    let mut deduped = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        if let Some(id) = conversation_item_native_id(&item).map(str::to_owned) {
+            if let Some(&existing_index) = index_by_id.get(&id) {
+                deduped[existing_index] = item;
+                continue;
+            }
+            index_by_id.insert(id, deduped.len());
+        }
+        deduped.push(item);
+    }
+    *items = deduped;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_items_deduplicates_repeated_message_ids() {
+        let mapper = OpenCodeProtocolMapper::new(ProviderInstanceRoute {
+            device_id: "d".into(),
+            provider_plugin_id: "p".into(),
+            provider_instance_id: "i".into(),
+        });
+        let conversation = mapper.resource("conv-1".into());
+        let messages = vec![
+            history_message("m1", "user", Some("first"), None),
+            history_message("m1", "user", Some("updated"), None),
+        ];
+        let items = mapper.conversation_items(&conversation, &messages);
+        assert_eq!(items.len(), 1);
+        let ConversationItem::MessageConversationItem(msg) = &items[0] else {
+            panic!("expected message");
+        };
+        let ContentBlock::TextContentBlock(block) = &msg.contents[0] else {
+            panic!("expected text");
+        };
+        assert_eq!(block.text, "updated");
+    }
 
     #[test]
     fn errors_show_only_readable_messages_in_history_and_tools() {

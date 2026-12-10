@@ -376,34 +376,15 @@ impl ProviderGatewayService {
                 json_rpc_response(jsonrpc, id, result)
             }
             gateway::ProtocolRequest::ConversationList { jsonrpc, id, params } => {
-                let result = self.conversation_list(params).await.and_then(|mut response| {
-                    for conversation in &mut response.conversations {
-                        self.conversation_state
-                            .decorate(caller_scope, conversation)
-                            .map_err(gateway_error)?;
-                    }
-                    Ok(response)
-                });
+                let result = self.conversation_list_for_scope(caller_scope, params).await;
                 json_rpc_response(jsonrpc, id, result)
             }
             gateway::ProtocolRequest::ConversationSearch { jsonrpc, id, params } => {
-                let result = self.conversation_search(params).await.and_then(|mut response| {
-                    for conversation in &mut response.conversations {
-                        self.conversation_state
-                            .decorate(caller_scope, conversation)
-                            .map_err(gateway_error)?;
-                    }
-                    Ok(response)
-                });
+                let result = self.conversation_search_for_scope(caller_scope, params).await;
                 json_rpc_response(jsonrpc, id, result)
             }
             gateway::ProtocolRequest::ConversationGet { jsonrpc, id, params } => {
-                let result = self.conversation_get(params).await.and_then(|mut response| {
-                    self.conversation_state
-                        .decorate(caller_scope, &mut response.conversation)
-                        .map_err(gateway_error)?;
-                    Ok(response)
-                });
+                let result = self.conversation_get_for_scope(caller_scope, params).await;
                 json_rpc_response(jsonrpc, id, result)
             }
             gateway::ProtocolRequest::ConversationMarkRead { jsonrpc, id, params } => {

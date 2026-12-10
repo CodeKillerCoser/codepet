@@ -6,9 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestPluginIdentityAndNativeInputs(t *testing.T) {
@@ -217,6 +220,7 @@ func TestSyncDiskConversationsAndDualStoreRouting(t *testing.T) {
 	ready := make(chan struct{})
 	close(ready)
 	h = &hubClient{
+		owned:      true,
 		base:       srv.URL,
 		http:       srv.Client(),
 		ctx:        context.Background(),
@@ -254,7 +258,15 @@ func TestSyncDiskConversationsAndDualStoreRouting(t *testing.T) {
 	p.initialized = true
 	p.initParams = object{"hostDeviceId": "dev-1"}
 	route := object{"deviceId": "dev-1", "providerPluginId": pluginID, "providerInstanceId": "agy-hub"}
-	p.instances[routeKey(route)] = &instance{value: object{"route": route, "status": "ready"}}
+	p.instances[routeKey(route)] = &instance{value: object{
+		"route":        route,
+		"pluginId":     pluginID,
+		"instanceKind": "agy-hub",
+		"displayName":  "Antigravity Hub",
+		"harness":      object{"id": "agy-hub", "displayName": "Antigravity Hub"},
+		"status":       "ready",
+		"capabilities": p.capabilities,
+	}}
 	p.client = h
 	p.cliClient = cliHub
 	// Seed a truly deleted conversation with no .db in either store.
@@ -294,4 +306,415 @@ func TestSyncDiskConversationsAndDualStoreRouting(t *testing.T) {
 	if ideLoads.Load() != 1 {
 		t.Fatalf("expected no duplicate LoadTrajectory call, got %d", ideLoads.Load())
 	}
+}
+
+func initTestGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hi\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "."},
+		{"commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+}
+
+func TestWorktreeModeCapabilitiesAndCreateConversation(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	initTestGitRepo(t, repo)
+	nonGit := filepath.Join(tmp, "nongit")
+	if err := os.MkdirAll(nonGit, 0700); err != nil {
+		t.Fatal(err)
+	}
+	projectWt := filepath.Join(tmp, "worktrees", "repo", "wt-project")
+	standaloneWt := filepath.Join(tmp, "worktrees", "repo", "wt-standalone")
+
+	var lastStartReq object
+	var createWtCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req object
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case servicePath + "GetMendelFlags":
+			_, _ = w.Write([]byte(`{"experimentConfig":{"experiments":[]}}`))
+		case servicePath + "GetCascadeModelConfigData":
+			_, _ = w.Write([]byte(`{"clientModelConfigs":[{"modelId":"m1","label":"M1","modelOrAlias":{"model":"m1"}}]}`))
+		case servicePath + "ReadProjects":
+			resp := object{
+				"projects": []any{
+					object{
+						"id":   "proj-git",
+						"name": "repo",
+						"projectResources": object{
+							"resources": []any{
+								object{"gitFolder": object{"folderUri": fileURI(repo), "defaultBranch": "main"}},
+							},
+						},
+					},
+					object{
+						"id":   "proj-nongit",
+						"name": "nongit",
+						"projectResources": object{
+							"resources": []any{
+								object{"folderUri": fileURI(nonGit)},
+							},
+						},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		case servicePath + "CreateWorktree":
+			createWtCalls++
+			_ = os.MkdirAll(standaloneWt, 0700)
+			_ = json.NewEncoder(w).Encode(object{
+				"worktreeDirUri": fileURI(standaloneWt),
+				"worktreeName":   "wt-standalone",
+			})
+		case servicePath + "StartCascade":
+			lastStartReq = req
+			resp := object{"cascadeId": newID()}
+			if cfg := obj(req["projectEnvConfig"]); len(obj(cfg["newEnvironmentArgs"])) == 0 && cfg["newEnvironmentArgs"] != nil {
+				_ = os.MkdirAll(projectWt, 0700)
+				resp["projectEnvInfo"] = object{
+					"environmentId": "env-1",
+					"workspaceUris": []any{fileURI(projectWt)},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	h := &hubClient{
+		base:       srv.URL,
+		http:       srv.Client(),
+		ctx:        context.Background(),
+		generation: "gen-wt",
+		appDataDir: appDataDirIDE,
+		models:     map[string]object{},
+	}
+	caps, err := h.capabilities()
+	if err != nil {
+		t.Fatalf("capabilities failed: %v", err)
+	}
+	wsMode := obj(obj(caps["conversationCreate"])["workspaceMode"])
+	if wsMode["defaultId"] != "local" {
+		t.Fatalf("expected default workspaceMode local, got %v", wsMode["defaultId"])
+	}
+	var hasWorktree bool
+	for _, opt := range array(wsMode["options"]) {
+		if obj(opt)["id"] == "worktree" {
+			hasWorktree = true
+		}
+	}
+	if !hasWorktree {
+		t.Fatalf("expected worktree option in capabilities, got %v", wsMode)
+	}
+
+	sdk, err := loadContracts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := newProvider(sdk, func(object) error { return nil }, func(e error) { t.Fatal(e) })
+	dataDir := t.TempDir()
+	p.dataDir = dataDir
+	p.stateFile = filepath.Join(dataDir, "state.json")
+	p.initialized = true
+	p.initParams = object{"hostDeviceId": "dev-1"}
+	p.capabilities = caps
+	route := object{"deviceId": "dev-1", "providerPluginId": pluginID, "providerInstanceId": "agy-hub"}
+	p.instances[routeKey(route)] = &instance{value: object{
+		"route":        route,
+		"pluginId":     pluginID,
+		"instanceKind": "agy-hub",
+		"displayName":  "Antigravity Hub",
+		"harness":      object{"id": "agy-hub", "displayName": "Antigravity Hub"},
+		"status":       "ready",
+		"capabilities": p.capabilities,
+	}}
+	p.client = h
+
+	// 1. Project worktree mode uses native projectEnvConfig.newEnvironmentArgs and preserves project identity.
+	projRef := full(route, "proj-git")
+	res, err := p.createConversation(object{
+		"route":         route,
+		"project":       projRef,
+		"workspaceMode": "worktree",
+	})
+	if err != nil {
+		t.Fatalf("project worktree createConversation failed: %v", err)
+	}
+	conv := obj(res["conversation"])
+	if str(conv["workspaceRoot"]) != projectWt {
+		t.Fatalf("expected project worktree path %q, got %q", projectWt, str(conv["workspaceRoot"]))
+	}
+	if str(obj(conv["project"])["nativeResourceId"]) != "proj-git" {
+		t.Fatalf("expected project proj-git preserved, got %v", conv["project"])
+	}
+	if obj(lastStartReq["projectEnvConfig"])["newEnvironmentArgs"] == nil {
+		t.Fatalf("expected newEnvironmentArgs in StartCascade, got %v", lastStartReq)
+	}
+
+	// 2. Standalone worktree mode calls CreateWorktree and passes the worktree URI.
+	res, err = p.createConversation(object{
+		"route":         route,
+		"workspaceRoot": repo,
+		"workspaceMode": "worktree",
+	})
+	if err != nil {
+		t.Fatalf("standalone worktree createConversation failed: %v", err)
+	}
+	if createWtCalls != 1 {
+		t.Fatalf("expected 1 CreateWorktree call, got %d", createWtCalls)
+	}
+	conv = obj(res["conversation"])
+	if str(conv["workspaceRoot"]) != standaloneWt {
+		t.Fatalf("expected standalone worktree path %q, got %q", standaloneWt, str(conv["workspaceRoot"]))
+	}
+
+	// 3. Non-git folder rejects worktree mode explicitly.
+	if _, err := p.createConversation(object{
+		"route":         route,
+		"workspaceRoot": nonGit,
+		"workspaceMode": "worktree",
+	}); err == nil {
+		t.Fatal("expected worktree mode on non-git folder to fail")
+	}
+
+	// 4. Unsupported workspaceMode is rejected.
+	if _, err := p.createConversation(object{
+		"route":         route,
+		"workspaceRoot": repo,
+		"workspaceMode": "cloud-unknown",
+	}); err == nil {
+		t.Fatal("expected unsupported workspaceMode to fail")
+	}
+}
+
+func TestHistoryFromStepsDisambiguatesDuplicateUserMessageIDs(t *testing.T) {
+	sdk, err := loadContracts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := newProvider(sdk, func(object) error { return nil }, func(e error) { t.Fatal(e) })
+	r := object{"deviceId": "test", "providerPluginId": pluginID, "providerInstanceId": "agy-hub"}
+	c := &conversation{
+		Route: r,
+		Value: object{"resource": routed(r, "sid"), "project": nil, "title": "Dup QA", "status": "idle", "updatedAt": now()},
+	}
+	// Duplicate clientMessageId across consecutive and non-consecutive user steps (e.g. IDE retry/steer without c.Steered entry).
+	steps := []any{
+		object{"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": object{"clientMessageId": "msg-1", "items": []any{object{"text": "first"}}}},
+		object{"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": object{"clientMessageId": "msg-1", "items": []any{object{"text": "retry same id"}}}},
+		object{"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": object{"response": "ok"}},
+		object{"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": object{"clientMessageId": "msg-2", "items": []any{object{"text": "second"}}}},
+		object{"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": object{"clientMessageId": "msg-1", "items": []any{object{"text": "reused earlier id"}}}},
+	}
+	p.historyFromSteps(c, steps, false)
+	if len(c.Items) != 5 {
+		t.Fatalf("expected all 5 steps preserved with unique IDs, got %d", len(c.Items))
+	}
+	seenIDs := map[string]bool{}
+	seenContentIDs := map[string]bool{}
+	for _, item := range c.Items {
+		id := str(obj(item["resource"])["nativeResourceId"])
+		if seenIDs[id] {
+			t.Fatalf("duplicate item id %q in %v", id, c.Items)
+		}
+		seenIDs[id] = true
+		for _, content := range array(item["contents"]) {
+			cid := str(obj(content)["contentId"])
+			if seenContentIDs[cid] {
+				t.Fatalf("duplicate contentId %q in %v", cid, c.Items)
+			}
+			seenContentIDs[cid] = true
+		}
+	}
+	if len(c.Turns) != 2 {
+		t.Fatalf("expected 2 unique turns, got %d", len(c.Turns))
+	}
+}
+
+func TestDiscoverAndAttachExternalHubWithoutKillingOrHijacking(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	daemonDir := filepath.Join(home, ".gemini", "antigravity", "daemon")
+	convDir := filepath.Join(home, ".gemini", "antigravity", "conversations")
+	if err := os.MkdirAll(daemonDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(convDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(convDir, "active-ide.db"), []byte("db"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const wantToken = "external-csrf-token"
+	var loadTrajectoryCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+		case servicePath + "ListProjects":
+			if r.Header.Get("X-Codeium-Csrf-Token") != wantToken {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"projectIds":[]}`))
+		case servicePath + "LoadTrajectory":
+			loadTrajectoryCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var port int
+	if _, err := json.Marshal(srv.URL); err == nil {
+		// Parse host:port from httptest server URL.
+		u := srv.Listener.Addr().String()
+		_, portStr, _ := strings.Cut(u, ":")
+		for i := len(u) - 1; i >= 0; i-- {
+			if u[i] == ':' {
+				portStr = u[i+1:]
+				break
+			}
+		}
+		for _, ch := range portStr {
+			port = port*10 + int(ch-'0')
+		}
+	}
+	// Write a stale dead-PID file and a live discovery file using our own PID.
+	stale := object{"pid": 99999999, "httpPort": 1, "lsVersion": "1.0.0", "csrfToken": "dead"}
+	live := object{"pid": os.Getpid(), "httpPort": port, "lsVersion": "2.39.0", "csrfToken": wantToken}
+	bStale, _ := json.Marshal(stale)
+	bLive, _ := json.Marshal(live)
+	if err := os.WriteFile(filepath.Join(daemonDir, "hub_1.json"), bStale, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(daemonDir, "hub_live.json"), bLive, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	found := discoverExternalHub(appDataDirIDE, 0)
+	if found == nil {
+		t.Fatal("expected discoverExternalHub to find live external Hub")
+	}
+	if found.PID != os.Getpid() || found.HTTPPort != port || found.LSVersion != "2.39.0" {
+		t.Fatalf("unexpected discovery: %+v", found)
+	}
+
+	var onClosedCalled atomic.Bool
+	attached := attachHub(found, "", appDataDirIDE, func(*hubClient) { onClosedCalled.Store(true) })
+	if attached.owned {
+		t.Fatal("attached hub must not be marked owned")
+	}
+	// Attached external Hub must NEVER probe unseen .db files with LoadTrajectory.
+	attached.syncDiskConversations()
+	if loadTrajectoryCalls.Load() != 0 {
+		t.Fatalf("attached hub must not call LoadTrajectory, got %d", loadTrajectoryCalls.Load())
+	}
+	// Closing an attached Hub must NOT terminate the external process or fire spurious onClosed.
+	attached.close()
+	if onClosedCalled.Load() {
+		t.Fatal("intentional close of attached hub must not invoke onClosed")
+	}
+
+	// An owned Hub must also skip LoadTrajectory whenever another live Hub exists for the same appDataDir.
+	owned := &hubClient{
+		owned:            true,
+		pid:              os.Getpid() + 1,
+		appDataDir:       appDataDirIDE,
+		base:             srv.URL,
+		http:             srv.Client(),
+		ctx:              context.Background(),
+		summaryCache:     map[string]nativeConversation{},
+		ignoredSummaries: map[string]bool{},
+		diskProbed:       map[string]diskFileStamp{},
+	}
+	owned.syncDiskConversations()
+	if loadTrajectoryCalls.Load() != 0 {
+		t.Fatalf("owned hub must not call LoadTrajectory while an external hub is alive, got %d", loadTrajectoryCalls.Load())
+	}
+
+	// Simulate an attached external Hub disconnecting when another external Hub is discoverable:
+	// onClosed should automatically recover and re-attach without sticking in error.
+	sdk, err := loadContracts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := newProvider(sdk, func(object) error { return nil }, func(e error) { t.Fatal(e) })
+	p.initialized = true
+	p.initParams = object{"hostDeviceId": "dev-1"}
+	route := object{"deviceId": "dev-1", "providerPluginId": pluginID, "providerInstanceId": "agy-hub"}
+	p.instances[routeKey(route)] = &instance{value: object{
+		"route":        route,
+		"pluginId":     pluginID,
+		"instanceKind": "agy-hub",
+		"displayName":  "Antigravity Hub",
+		"harness":      object{"id": "agy-hub", "displayName": "Antigravity Hub"},
+		"status":       "ready",
+		"capabilities": p.capabilities,
+	}}
+	oldCtx, oldCancel := context.WithCancel(context.Background())
+	oldCancel()
+	old := &hubClient{
+		owned:      false,
+		pid:        99999998,
+		appDataDir: appDataDirIDE,
+		ctx:        oldCtx,
+		stop:       oldCancel,
+		exited:     make(chan struct{}),
+		generation: "old-gen",
+		models:     map[string]object{},
+	}
+	close(old.exited)
+	p.client = old
+
+	p.onClosed(old)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		recovered := p.client != nil && p.client != old && p.instances[routeKey(route)].value["status"] == "ready"
+		p.mu.Unlock()
+		if recovered {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	p.mu.Lock()
+	recoveredClient := p.client
+	status := p.instances[routeKey(route)].value["status"]
+	p.mu.Unlock()
+	if recoveredClient == nil || recoveredClient == old || status != "ready" {
+		t.Fatalf("expected automatic recovery to live hub, got client=%v status=%v", recoveredClient, status)
+	}
+	recoveredClient.close()
 }

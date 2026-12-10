@@ -147,8 +147,14 @@ func (p *provider) historyLocked(params object) (object, error) {
 		return nil, e
 	}
 	ids := []string{}
+	seenTurns := map[string]bool{}
 	for i := len(c.Turns) - 1; i >= 0; i-- {
-		ids = append(ids, str(obj(c.Turns[i]["resource"])["nativeResourceId"]))
+		tid := str(obj(c.Turns[i]["resource"])["nativeResourceId"])
+		if tid == "" || seenTurns[tid] {
+			continue
+		}
+		seenTurns[tid] = true
+		ids = append(ids, tid)
 	}
 	selected, page, e := p.page(params, "history/"+digest(params["conversation"]), ids)
 	if e != nil {
@@ -159,10 +165,19 @@ func (p *provider) historyLocked(params object) (object, error) {
 		wanted[id] = true
 	}
 	items := []any{}
+	seenItems := map[string]bool{}
 	for _, item := range c.Items {
-		if wanted[str(obj(item["turn"])["nativeResourceId"])] {
-			items = append(items, clone(item))
+		if !wanted[str(obj(item["turn"])["nativeResourceId"])] {
+			continue
 		}
+		itemID := str(obj(item["resource"])["nativeResourceId"])
+		if itemID != "" {
+			if seenItems[itemID] {
+				continue
+			}
+			seenItems[itemID] = true
+		}
+		items = append(items, clone(item))
 	}
 	return object{"conversation": clone(c.Value), "items": items, "pageInfo": page}, nil
 }

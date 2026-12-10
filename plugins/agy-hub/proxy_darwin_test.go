@@ -73,3 +73,11 @@ func TestHubKeepsExplicitProxy(t *testing.T) {
 		t.Fatal("explicit proxy environment was replaced")
 	}
 }
+
+func TestMergeLoginPath(t *testing.T) {
+	got := mergeLoginPath("/usr/bin:/bin", "/opt/homebrew/bin:/usr/bin:/Users/test/go/bin", []string{"/opt/homebrew/bin", "/usr/local/bin"})
+	want := "/opt/homebrew/bin:/usr/bin:/Users/test/go/bin:/bin:/usr/local/bin"
+	if got != want {
+		t.Fatalf("mergeLoginPath = %q, want %q", got, want)
+	}
+}

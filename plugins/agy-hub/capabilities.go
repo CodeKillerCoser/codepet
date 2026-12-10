@@ -106,7 +106,7 @@ func (h *hubClient) capabilities() (object, error) {
 		}
 		selection["modelCatalog"] = catalog
 	}
-	cap := object{"methods": []any{"project.list", "project.get", "project.create", "conversation.create", "conversation.get", "conversation.list", "conversation.search", "conversation.active.list", "conversation.unread.list", "conversation.markRead", "conversation.releaseInteraction", "turn.start", "turn.interrupt", "turn.steer", "approval.resolve"}, "extensions": []any{}, "turnSend": selection, "conversationCreate": object{"supportsTitle": true, "selection": selection, "workspaceMode": object{"options": []any{object{"id": "local", "displayName": "Local folder"}}, "defaultId": "local"}}, "conversationListQuery": object{"updatedAfter": true, "ids": true, "orderedIds": true}}
+	cap := object{"methods": []any{"project.list", "project.get", "project.create", "conversation.create", "conversation.get", "conversation.list", "conversation.search", "conversation.active.list", "conversation.unread.list", "conversation.markRead", "conversation.releaseInteraction", "turn.start", "turn.interrupt", "turn.steer", "approval.resolve"}, "extensions": []any{}, "turnSend": selection, "conversationCreate": object{"supportsTitle": true, "selection": selection, "workspaceMode": object{"options": []any{object{"id": "local", "displayName": "Local folder"}, object{"id": "worktree", "displayName": "Worktree"}}, "defaultId": "local"}}, "conversationListQuery": object{"updatedAfter": true, "ids": true, "orderedIds": true}}
 	cap["revision"] = "agy-hub-" + digest(cap)[:20]
 	return cap, nil
 }

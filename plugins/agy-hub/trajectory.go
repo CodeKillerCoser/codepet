@@ -102,6 +102,8 @@ func (p *provider) historyFromSteps(c *conversation, steps []any, publish bool) 
 	}
 	turns := []object{}
 	items := []object{}
+	seenTurns := map[string]object{}
+	seenItems := map[string]bool{}
 	var turn object
 	var tid string
 	for index, raw := range steps {
@@ -117,22 +119,27 @@ func (p *provider) historyFromSteps(c *conversation, steps []any, publish bool) 
 			}
 			if key != tid {
 				tid = key
-				turn = oldTurns[key]
-				if turn == nil {
-					turn = object{"resource": routed(c.Route, tid), "conversation": c.Value["resource"], "status": "completed"}
-					if t := millis(meta["createdAt"]); t > 0 {
-						turn["startedAt"] = t
-						turn["updatedAt"] = t
+				if existing := seenTurns[key]; existing != nil {
+					turn = existing
+				} else {
+					turn = oldTurns[key]
+					if turn == nil {
+						turn = object{"resource": routed(c.Route, tid), "conversation": c.Value["resource"], "status": "completed"}
+						if t := millis(meta["createdAt"]); t > 0 {
+							turn["startedAt"] = t
+							turn["updatedAt"] = t
+						}
 					}
+					seenTurns[key] = turn
+					turns = append(turns, turn)
 				}
-				turns = append(turns, turn)
 			}
 		}
 		var item object
 		switch typ {
 		case "CORTEX_STEP_TYPE_USER_INPUT":
 			itemID := tid + "-user"
-			if c.Steered[str(u["clientMessageId"])] != "" {
+			if c.Steered[str(u["clientMessageId"])] != "" || seenItems[itemID] {
 				itemID = id
 			}
 			item = messageItem(c, turn, itemID, "message", "user", userText(u))
@@ -156,8 +163,12 @@ func (p *provider) historyFromSteps(c *conversation, steps []any, publish bool) 
 			item = toolItem(c, turn, id, step)
 		}
 		if item != nil {
-			items = append(items, item)
 			k := str(obj(item["resource"])["nativeResourceId"])
+			if seenItems[k] {
+				continue
+			}
+			seenItems[k] = true
+			items = append(items, item)
 			if publish && digest(previous[k]) != digest(item) {
 				p.emit("event.conversationItemUpserted", object{"item": item})
 			}
@@ -165,30 +176,23 @@ func (p *provider) historyFromSteps(c *conversation, steps []any, publish bool) 
 	}
 	if c.active != nil {
 		activeID := str(obj(c.active.value["resource"])["nativeResourceId"])
-		found := false
-		for _, t := range turns {
-			if obj(t["resource"])["nativeResourceId"] == activeID {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if seenTurns[activeID] == nil {
+			seenTurns[activeID] = c.active.value
 			turns = append(turns, c.active.value)
-			if v := previous[activeID+"-user"]; v != nil {
+			if v := previous[activeID+"-user"]; v != nil && !seenItems[activeID+"-user"] {
+				seenItems[activeID+"-user"] = true
 				items = append(items, v)
 			}
 		}
 	}
 	// Keep receipts for accepted turns that failed locally before Hub stored a step.
-	present := map[string]bool{}
-	for _, t := range turns {
-		present[str(obj(t["resource"])["nativeResourceId"])] = true
-	}
 	for _, t := range c.Turns {
 		id := str(obj(t["resource"])["nativeResourceId"])
-		if !present[id] && terminal(str(t["status"])) && t["error"] != nil {
+		if seenTurns[id] == nil && terminal(str(t["status"])) && t["error"] != nil {
+			seenTurns[id] = t
 			turns = append(turns, t)
-			if v := previous[id+"-user"]; v != nil {
+			if v := previous[id+"-user"]; v != nil && !seenItems[id+"-user"] {
+				seenItems[id+"-user"] = true
 				items = append(items, v)
 			}
 		}

@@ -34,9 +34,14 @@ func (p *provider) startInstance(params object) (object, error) {
 	p.mu.Unlock()
 	createdNew := a == nil
 	if a == nil {
-		var executable string
-		executable, e = resolveAgy(configured)
-		if e == nil {
+		executable, resolveErr := resolveAgy(configured)
+		if configured != "" && resolveErr != nil {
+			e = resolveErr
+		} else if ext := discoverExternalHub(appDataDirIDE, 0); ext != nil {
+			a = attachHub(ext, executable, appDataDirIDE, p.onClosed)
+		} else if resolveErr != nil {
+			e = resolveErr
+		} else {
 			a, e = launchHub(executable, appDataDirIDE, p.onClosed)
 		}
 		if e == nil {
@@ -51,7 +56,7 @@ func (p *provider) startInstance(params object) (object, error) {
 				p.mu.Unlock()
 			}
 		}
-	} else if configured != "" && configured != a.cmd.Path {
+	} else if configured != "" && a.executable != "" && configured != a.executable {
 		e = invalid("all instances share one agy executable")
 	}
 	p.mu.Lock()
@@ -146,7 +151,6 @@ func (p *provider) stopInstance(params object, destroy bool) (object, error) {
 }
 func (p *provider) onClosed(a *hubClient) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	for _, c := range p.conversations {
 		if c.active != nil && c.active.client == a {
 			p.finishLocked(c, "failed", errors.New("agy Hub process exited; accepted input was not retried"))
@@ -158,14 +162,116 @@ func (p *provider) onClosed(a *hubClient) {
 	if p.cliClient == a {
 		p.cliClient = nil
 	}
+	shouldRecoverExternal := false
+	var fallbackExecutable string
+	var fallbackModels map[string]object
 	if p.client == a {
 		p.client = nil
+		if !a.owned && !p.stopping {
+			for _, i := range p.instances {
+				if i.value["status"] == "ready" {
+					shouldRecoverExternal = true
+					i.value["status"] = "starting"
+					p.emit("event.instanceStatusChanged", object{"instance": i.value})
+				}
+			}
+			if shouldRecoverExternal {
+				fallbackExecutable = a.executable
+				fallbackModels = a.cloneModels()
+			}
+		} else {
+			for _, i := range p.instances {
+				if i.value["status"] == "ready" {
+					i.value["status"] = "error"
+					p.emit("event.instanceStatusChanged", object{"instance": i.value})
+				}
+			}
+		}
+	}
+	p.mu.Unlock()
+	if shouldRecoverExternal {
+		go p.recoverPrimaryHub(fallbackExecutable, fallbackModels)
+	}
+}
+
+func (p *provider) recoverPrimaryHub(executable string, fallbackModels map[string]object) {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
+	p.mu.Lock()
+	if p.stopping || p.client != nil {
+		p.mu.Unlock()
+		return
+	}
+	hasRecovering := false
+	configured := executable
+	for _, i := range p.instances {
+		if i.value["status"] == "starting" || i.value["status"] == "ready" {
+			hasRecovering = true
+			if configured == "" {
+				configured = str(i.settings["agyExecutable"])
+			}
+		}
+	}
+	p.mu.Unlock()
+	if !hasRecovering {
+		return
+	}
+	var next *hubClient
+	var err error
+	resolved, resolveErr := resolveAgy(configured)
+	if ext := discoverExternalHub(appDataDirIDE, 0); ext != nil {
+		next = attachHub(ext, resolved, appDataDirIDE, p.onClosed)
+	} else if resolveErr != nil {
+		err = resolveErr
+	} else {
+		next, err = launchHub(resolved, appDataDirIDE, p.onClosed)
+	}
+	var caps object
+	if err == nil && next != nil {
+		var capErr error
+		caps, capErr = next.capabilities()
+		if capErr != nil {
+			if len(fallbackModels) > 0 {
+				next.setModels(fallbackModels)
+			}
+			caps = nil
+		}
+	}
+	p.mu.Lock()
+	if err == nil && (p.stopping || p.client != nil || next == nil || next.ctx.Err() != nil) {
+		p.mu.Unlock()
+		if next != nil {
+			next.close()
+		}
+		return
+	}
+	if err != nil {
 		for _, i := range p.instances {
-			if i.value["status"] == "ready" {
+			if i.value["status"] == "starting" || i.value["status"] == "ready" {
 				i.value["status"] = "error"
 				p.emit("event.instanceStatusChanged", object{"instance": i.value})
 			}
 		}
+		p.mu.Unlock()
+		return
+	}
+	p.client = next
+	if caps != nil {
+		p.capabilities = caps
+	}
+	for _, i := range p.instances {
+		if i.value["status"] == "starting" || i.value["status"] == "ready" {
+			i.value["status"] = "ready"
+			i.value["capabilities"] = p.capabilities
+			i.value["harness"] = object{"id": "agy-hub", "displayName": "Antigravity Hub", "version": next.version}
+			p.emit("event.instanceStatusChanged", object{"instance": i.value})
+		}
+	}
+	cli := p.cliClient
+	models := next.cloneModels()
+	p.mu.Unlock()
+	if cli != nil && len(models) > 0 {
+		cli.setModels(models)
 	}
 }
 func normalizeSelection(cap, input, previous object) (object, error) {
@@ -302,9 +408,19 @@ func (p *provider) createConversation(params object) (object, error) {
 	if v := params["model"]; v != nil {
 		selectionInput["model"] = object{"kind": "flat", "modelId": v}
 	}
-	if params["reasoningEffort"] != nil || (params["workspaceMode"] != nil && params["workspaceMode"] != "local") || params["extension"] != nil {
+	if params["reasoningEffort"] != nil || params["extension"] != nil {
 		p.mu.Unlock()
-		return nil, invalid("workspaceMode, extension and separate reasoningEffort are unavailable; choose a model slug with its thinking level")
+		return nil, invalid("extension and separate reasoningEffort are unavailable; choose a model slug with its thinking level")
+	}
+	workspaceMode := str(params["workspaceMode"])
+	useWorktree := false
+	switch workspaceMode {
+	case "", "local", "main":
+	case "worktree":
+		useWorktree = true
+	default:
+		p.mu.Unlock()
+		return nil, protocolError("unsupported_workspace_mode", "Antigravity Hub does not support workspace mode "+workspaceMode)
 	}
 	selection, e := normalizeSelection(obj(p.capabilities["turnSend"]), selectionInput, object{})
 	p.mu.Unlock()
@@ -343,20 +459,85 @@ func (p *provider) createConversation(params object) (object, error) {
 		}
 	}
 	cwd := str(params["workspaceRoot"])
+	if useWorktree && cwd == "" {
+		return nil, protocolError("workspace_required", "Antigravity Hub worktree mode requires a project or workspaceRoot")
+	}
 	if cwd == "" {
 		cwd, _ = os.UserHomeDir()
 	}
-	if e = ensureWorkspace(cwd, defaultWorkspaceRoot()); e != nil {
+	if useWorktree {
+		if !filepath.IsAbs(cwd) {
+			return nil, protocolError("invalid_workspace_root", "Antigravity Hub worktree workspaceRoot must be an existing absolute directory")
+		}
+		stat, err := os.Stat(cwd)
+		if err != nil || !stat.IsDir() {
+			return nil, protocolError("invalid_workspace_root", "Antigravity Hub worktree workspaceRoot must be an existing absolute directory")
+		}
+	} else if e = ensureWorkspace(cwd, defaultWorkspaceRoot()); e != nil {
 		return nil, e
 	}
 	req := object{"source": "CORTEX_TRAJECTORY_SOURCE_SDK", "workspaceUris": []string{fileURI(cwd)}, "backend": "BACKEND_TYPE_LOCAL"}
-	if projectID != "" {
+	if useWorktree {
+		repoRoot, err := gitRepositoryRoot(cwd)
+		if err != nil {
+			return nil, err
+		}
+		if projectID != "" {
+			delete(req, "workspaceUris")
+			req["projectEnvConfig"] = object{"projectId": projectID, "newEnvironmentArgs": object{}}
+		} else {
+			wt, err := a.short("CreateWorktree", object{"repoUri": fileURI(repoRoot)})
+			if err != nil {
+				return nil, protocolError("worktree_create_failed", fmt.Sprintf("create Antigravity worktree: %v", err))
+			}
+			wtDir := localPath(str(wt["worktreeDirUri"]))
+			if wtDir == "" {
+				return nil, protocolError("worktree_create_failed", "Hub returned an empty worktree directory")
+			}
+			resolvedCwd := cwd
+			if r, err := filepath.EvalSymlinks(cwd); err == nil {
+				resolvedCwd = r
+			}
+			rel, relErr := filepath.Rel(repoRoot, filepath.Clean(resolvedCwd))
+			if relErr == nil && rel != "." && filepath.IsLocal(rel) {
+				wtDir = filepath.Join(wtDir, rel)
+				if err = os.MkdirAll(wtDir, 0700); err != nil {
+					return nil, protocolError("worktree_create_failed", fmt.Sprintf("prepare worktree subdirectory: %v", err))
+				}
+			}
+			cwd = wtDir
+			req["workspaceUris"] = []string{fileURI(cwd)}
+		}
+	} else if projectID != "" {
 		delete(req, "workspaceUris")
 		req["projectEnvConfig"] = object{"projectId": projectID, "defaultProjectEnvironment": object{}}
 	}
 	native, e := a.short("StartCascade", req)
 	if e != nil {
 		return nil, e
+	}
+	if useWorktree && projectID != "" {
+		var wtPath string
+		for _, rawURI := range array(obj(native["projectEnvInfo"])["workspaceUris"]) {
+			if p := localPath(str(rawURI)); p != "" {
+				wtPath = p
+				break
+			}
+		}
+		resolvedCwd := filepath.Clean(cwd)
+		if r, err := filepath.EvalSymlinks(resolvedCwd); err == nil {
+			resolvedCwd = filepath.Clean(r)
+		}
+		resolvedWt := filepath.Clean(wtPath)
+		if resolvedWt != "" {
+			if r, err := filepath.EvalSymlinks(resolvedWt); err == nil {
+				resolvedWt = filepath.Clean(r)
+			}
+		}
+		if wtPath == "" || resolvedWt == resolvedCwd {
+			return nil, protocolError("worktree_create_failed", "Hub did not create an isolated worktree for this project; ensure the project root is configured as a Git repository")
+		}
+		cwd = wtPath
 	}
 	sid := str(native["cascadeId"])
 	if sid == "" {

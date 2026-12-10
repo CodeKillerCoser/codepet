@@ -298,151 +298,21 @@ impl ProtocolServer for ProviderGatewayService {
         &'a self,
         request: gateway::ConversationListRequest,
     ) -> gateway::ProtocolFuture<'a, gateway::ConversationListResponse> {
-        Box::pin(async move {
-            let project_provider_id = match &request.project_filter {
-                gateway::ConversationProjectFilter::ConversationProjectFilterProject(filter) => {
-                    validate_gateway_resource(&filter.project)?;
-                    Some(filter.project.provider_id.as_str())
-                }
-                _ => None,
-            };
-            if project_provider_id.is_some_and(|id| id != request.provider_id) {
-                return Err(gateway::ProtocolError {
-                    code: "mismatched_provider_route".to_string(),
-                    message: "conversation project filter must target the requested Provider"
-                        .to_string(),
-                    retryable: false,
-                    details: None,
-                });
-            }
-            let route = self.resolve_provider_route(&request.provider_id).await?;
-            let project_filter = self.resolve_project_filter(request.project_filter).await?;
-            let snapshot_cursor = self.current_event_cursor();
-            let response = self
-                .manager
-                .conversation_list(provider::ConversationListRequest {
-                    route,
-                    cursor: request.cursor,
-                    limit: request.limit,
-                    project_filter,
-                    query: None,
-                    reader_scope: None,
-                })
-                .await
-                .map_err(gateway_error)?;
-            let mut conversations = Vec::with_capacity(response.conversations.len());
-            for conversation in response.conversations {
-                let mut conversation = project_provider_conversation(conversation, &[]);
-                self.observe_conversation_summary(&conversation)?;
-                self.conversation_state
-                    .decorate(DEFAULT_TURN_SEND_CALLER_SCOPE, &mut conversation)
-                    .map_err(gateway_error)?;
-                conversations.push(conversation);
-            }
-            Ok(gateway::ConversationListResponse {
-                conversations,
-                page_info: gateway::PageInfo {
-                    next_cursor: response.page_info.next_cursor,
-                },
-                snapshot_cursor,
-            })
-        })
+        Box::pin(self.conversation_list_for_scope(DEFAULT_TURN_SEND_CALLER_SCOPE, request))
     }
 
     fn conversation_search<'a>(
         &'a self,
         request: gateway::ConversationSearchRequest,
     ) -> gateway::ProtocolFuture<'a, gateway::ConversationSearchResponse> {
-        Box::pin(async move {
-            if request.search_term.trim().is_empty() {
-                return Err(gateway::ProtocolError {
-                    code: "invalid_request".to_string(),
-                    message: "conversation.search requires a non-empty searchTerm".to_string(),
-                    retryable: false,
-                    details: None,
-                });
-            }
-            let snapshot_cursor = self.current_event_cursor();
-            let route = self.resolve_provider_route(&request.provider_id).await?;
-            let response = self
-                .manager
-                .conversation_search(provider::ConversationSearchRequest {
-                    route,
-                    search_term: request.search_term,
-                    cursor: request.cursor,
-                    limit: request.limit,
-                })
-                .await
-                .map_err(gateway_error)?;
-            let mut conversations = Vec::with_capacity(response.conversations.len());
-            for conversation in response.conversations {
-                let mut conversation = project_provider_conversation(conversation, &[]);
-                self.observe_conversation_summary(&conversation)?;
-                self.conversation_state
-                    .decorate(DEFAULT_TURN_SEND_CALLER_SCOPE, &mut conversation)
-                    .map_err(gateway_error)?;
-                conversations.push(conversation);
-            }
-            Ok(gateway::ConversationSearchResponse {
-                conversations,
-                page_info: gateway::PageInfo {
-                    next_cursor: response.page_info.next_cursor,
-                },
-                snapshot_cursor,
-            })
-        })
+        Box::pin(self.conversation_search_for_scope(DEFAULT_TURN_SEND_CALLER_SCOPE, request))
     }
 
     fn conversation_get<'a>(
         &'a self,
         request: gateway::ConversationGetRequest,
     ) -> gateway::ProtocolFuture<'a, gateway::ConversationGetResponse> {
-        Box::pin(async move {
-            let initial_page = request.cursor.is_none();
-            let snapshot_cursor = self.current_event_cursor();
-            let conversation = self.resolve_resource(request.conversation).await?;
-            let response = self
-                .manager
-                .conversation_get(provider::ConversationGetRequest {
-                    conversation,
-                    cursor: request.cursor,
-                    limit: request.limit,
-                })
-                .await
-                .map_err(gateway_error)?;
-            let mut conversation = project_provider_conversation(response.conversation, &response.items);
-            let items = response.items;
-            self.observe_conversation_summary(&conversation)?;
-            if self
-                .conversation_state
-                .observe_detail(&conversation.resource, &items)
-                .map_err(gateway_error)?
-                .is_some()
-            {
-                self.invalidate_recent(&conversation.resource.provider_id)?;
-            }
-            self.conversation_state
-                .decorate(DEFAULT_TURN_SEND_CALLER_SCOPE, &mut conversation)
-                .map_err(gateway_error)?;
-            let turns = if initial_page {
-                Some(
-                    self.conversation_state
-                        .recent_turn_failures(&conversation.resource)
-                        .map_err(gateway_error)?,
-                )
-            } else {
-                None
-            };
-            Ok(gateway::ConversationGetResponse {
-                turns,
-                conversation,
-                items,
-                page_info: response.page_info.map(|page_info| gateway::PageInfo {
-                    next_cursor: page_info.next_cursor,
-                }),
-                snapshot_cursor,
-            })
-        })
+        Box::pin(self.conversation_get_for_scope(DEFAULT_TURN_SEND_CALLER_SCOPE, request))
     }
 
     fn conversation_release_interaction<'a>(

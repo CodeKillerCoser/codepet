@@ -2707,6 +2707,7 @@ fn read_claude_history_items(
     })?;
     let mut items = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_item_ids = HashSet::new();
     let mut tool_indexes = HashMap::<String, usize>::new();
     for (index, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
         let Ok(record) = serde_json::from_str::<Value>(&line) else {
@@ -2731,16 +2732,23 @@ fn read_claude_history_items(
         }
         let turn = routed_resource(route, format!("{native_id}:turn"));
         if let Some(text) = message.get("content").and_then(claude_message_text) {
+            let message_item_id = if seen_item_ids.insert(native_id.clone()) {
+                native_id.clone()
+            } else {
+                let disambiguated = format!("{native_id}:message:{index}");
+                seen_item_ids.insert(disambiguated.clone());
+                disambiguated
+            };
             items.push(ConversationItem::MessageConversationItem(MessageConversationItem {
                 meta: None,
-                resource: routed_resource(route, native_id.clone()),
+                resource: routed_resource(route, message_item_id.clone()),
                 turn: turn.clone(),
                 conversation: conversation.clone(),
                 kind: MessageConversationItemKind::Message,
                 status: ConversationItemStatus::Completed,
                 role,
                 contents: vec![ContentBlock::TextContentBlock(TextContentBlock {
-                    content_id: format!("{native_id}:text"),
+                    content_id: format!("{message_item_id}:text"),
                     kind: TextContentBlockKind::Text,
                     text,
                     truncation: None,
@@ -2792,10 +2800,35 @@ fn read_claude_history_items(
                         timing: None,
                         annotations: None,
                     };
+                    if let Some(&existing_index) = tool_indexes.get(call_id) {
+                        match &mut items[existing_index] {
+                            ConversationItem::CommandConversationItem(existing) => {
+                                existing.title = Some(title);
+                                existing.tool.name = tool.name;
+                                existing.tool.category = tool.category;
+                                existing.tool.input = tool.input;
+                            }
+                            ConversationItem::ToolConversationItem(existing) => {
+                                existing.title = Some(title);
+                                existing.tool.name = tool.name;
+                                existing.tool.category = tool.category;
+                                existing.tool.input = tool.input;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    let tool_item_id = if seen_item_ids.insert(call_id.to_string()) {
+                        call_id.to_string()
+                    } else {
+                        let disambiguated = format!("{call_id}:tool:{index}:{part_index}");
+                        seen_item_ids.insert(disambiguated.clone());
+                        disambiguated
+                    };
                     let item = if command.is_some() {
                         ConversationItem::CommandConversationItem(CommandConversationItem {
                         meta: None,
-                        resource: routed_resource(route, call_id.to_string()),
+                        resource: routed_resource(route, tool_item_id),
                         turn: turn.clone(),
                         conversation: conversation.clone(),
                         kind: CommandConversationItemKind::Command,
@@ -2806,7 +2839,7 @@ fn read_claude_history_items(
                     } else {
                         ConversationItem::ToolConversationItem(ToolConversationItem {
                             meta: None,
-                            resource: routed_resource(route, call_id.to_string()),
+                            resource: routed_resource(route, tool_item_id),
                             turn: turn.clone(), conversation: conversation.clone(),
                             kind: ToolConversationItemKind::Tool,
                             status: ConversationItemStatus::Completed,
@@ -3269,6 +3302,34 @@ mod tests {
         let Some(ToolOutcome::ToolSuccessOutcome(outcome)) = &tool.outcome else { panic!("success") };
         let ContentBlock::OutputContentBlock(output) = &outcome.content[0] else { panic!("output") };
         assert_eq!(output.text, "tests passed");
+    }
+
+    #[test]
+    fn deduplicates_repeated_tool_use_ids_in_persisted_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("dup-tools.jsonl");
+        std::fs::write(
+            &history,
+            concat!(
+                "{\"uuid\":\"m1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{\"path\":\"a.rs\"}}]}}\n",
+                "{\"uuid\":\"m2\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{\"path\":\"b.rs\"}}]}}\n",
+                "{\"uuid\":\"m3\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"ok\"}]}}\n"
+            ),
+        )
+        .unwrap();
+        let route = ProviderInstanceRoute {
+            device_id: "device".to_string(),
+            provider_plugin_id: CLAUDE_PLUGIN_ID.to_string(),
+            provider_instance_id: "claude".to_string(),
+        };
+        let conversation = routed_resource(&route, "dup-tools".to_string());
+        let items = read_claude_history_items(&history, &route, &conversation).unwrap();
+        assert_eq!(items.len(), 1);
+        let ConversationItem::ToolConversationItem(tool_item) = &items[0] else {
+            panic!("expected tool item");
+        };
+        assert_eq!(tool_item.resource.native_resource_id, "toolu_1");
+        assert!(tool_item.tool.outcome.is_some());
     }
 
     #[test]

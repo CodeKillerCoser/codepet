@@ -17,3 +17,7 @@ func killProcess(cmd *exec.Cmd) {
 func fmtPID(cmd *exec.Cmd) string { return strconv.Itoa(cmd.Process.Pid) }
 
 func terminateProcess(cmd *exec.Cmd) { killProcess(cmd) }
+
+func processAlive(pid int) bool { return pid > 0 }
+
+func processCommand(pid int) string { return "" }

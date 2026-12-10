@@ -757,6 +757,7 @@ impl Provider for CodexProvider {
                         &mut items,
                     );
                 }
+                crate::mapper::deduplicate_conversation_items(&mut items);
                 let mut conversation = mapper.conversation_with_active_turn(&snapshot, active_turn);
                 drop(mapper);
                 runtime.project_conversation(&mut conversation);

@@ -165,6 +165,82 @@ func (p *provider) refreshNative(route object, force bool) error {
 	}
 	return nil
 }
+// maybeHandOffToExternalHub switches from an owned spawned `agy --hub` to an
+// external Hub (such as Antigravity.app's language_server) as soon as one
+// appears and no owned turn is active, preventing split-brain access to the
+// shared ~/.gemini/antigravity database.
+func (p *provider) maybeHandOffToExternalHub() {
+	p.mu.Lock()
+	old := p.client
+	if p.stopping || old == nil || !old.owned {
+		p.mu.Unlock()
+		return
+	}
+	for _, c := range p.conversations {
+		if c.active != nil && c.active.client == old {
+			p.mu.Unlock()
+			return
+		}
+	}
+	oldPID := old.pid
+	executable := old.executable
+	p.mu.Unlock()
+
+	ext := discoverExternalHub(appDataDirIDE, oldPID)
+	if ext == nil {
+		return
+	}
+	next := attachHub(ext, executable, appDataDirIDE, p.onClosed)
+	caps, capErr := next.capabilities()
+	if capErr != nil {
+		next.setModels(old.cloneModels())
+	}
+
+	p.lifecycle.Lock()
+	p.mu.Lock()
+	if p.stopping || p.client != old {
+		p.mu.Unlock()
+		p.lifecycle.Unlock()
+		next.close()
+		return
+	}
+	for _, c := range p.conversations {
+		if c.active != nil && c.active.client == old {
+			p.mu.Unlock()
+			p.lifecycle.Unlock()
+			next.close()
+			return
+		}
+	}
+	p.client = next
+	for _, c := range p.conversations {
+		if c.Loaded == old.generation {
+			c.Loaded = ""
+		}
+	}
+	if capErr == nil && caps != nil {
+		p.capabilities = caps
+	}
+	for _, i := range p.instances {
+		if i.value["status"] == "ready" {
+			i.value["harness"] = object{"id": "agy-hub", "displayName": "Antigravity Hub", "version": next.version}
+			if capErr == nil && caps != nil {
+				i.value["capabilities"] = caps
+			}
+			p.emit("event.instanceStatusChanged", object{"instance": i.value})
+		}
+	}
+	cli := p.cliClient
+	models := next.cloneModels()
+	p.mu.Unlock()
+	p.lifecycle.Unlock()
+
+	if cli != nil && len(models) > 0 {
+		cli.setModels(models)
+	}
+	old.close()
+}
+
 func (p *provider) startInventoryPoll() {
 	p.mu.Lock()
 	if p.pollStarted {
@@ -178,11 +254,16 @@ func (p *provider) startInventoryPoll() {
 		defer ticker.Stop()
 		lastError := ""
 		var lastCapCheck time.Time
+		var lastHandoffCheck time.Time
 		for {
 			select {
 			case <-p.stopPoll:
 				return
 			case <-ticker.C:
+				if time.Since(lastHandoffCheck) >= 4*time.Second {
+					lastHandoffCheck = time.Now()
+					p.maybeHandOffToExternalHub()
+				}
 				p.mu.Lock()
 				routes := []object{}
 				for _, i := range p.instances {

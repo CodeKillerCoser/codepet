@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -179,11 +180,17 @@ func conversationDiskStamp(dir, id string, info os.FileInfo) diskFileStamp {
 	return stamp
 }
 
-// A running `agy --hub` only indexes local conversation databases at startup
-// and does not watch for new databases created by Antigravity IDE. Probing
-// unseen local .db files via LoadTrajectory registers them into the live
-// JetboxSubscribeToSummaries stream without restarting Hub.
+// Probing unseen local .db files via LoadTrajectory is only safe for an owned
+// Hub when no external Hub (such as Antigravity.app's language_server) is
+// running against the same appDataDir. Calling LoadTrajectory on a live IDE
+// conversation from a second Hub causes split-brain turn hijacking.
 func (h *hubClient) syncDiskConversations() {
+	if !h.owned {
+		return
+	}
+	if discoverExternalHub(h.appDataDir, h.pid) != nil {
+		return
+	}
 	dir := appDataConversationsDir(h.appDataDir)
 	if dir == "" {
 		return
@@ -206,6 +213,7 @@ func (h *hubClient) syncDiskConversations() {
 	}
 	h.summaryMu.Unlock()
 
+	now := time.Now()
 	h.diskProbeMu.Lock()
 	var missing []string
 	for _, entry := range entries {
@@ -225,6 +233,10 @@ func (h *hubClient) syncDiskConversations() {
 			continue
 		}
 		stamp := conversationDiskStamp(dir, id, info)
+		// Never probe a database with a recently written WAL file (active turn).
+		if stamp.walSize > 0 && now.Sub(time.Unix(0, stamp.walMod)) < 10*time.Second {
+			continue
+		}
 		if prev, ok := h.diskProbed[id]; ok && prev == stamp {
 			continue
 		}
@@ -434,6 +446,45 @@ func (p *provider) projectRequest(method string, params object) (object, error) 
 	page, info, _, e := p.snapshotPageLocked(params, "projects/"+p.routeBindingLocked(route), rows)
 	return object{"projects": page, "pageInfo": info}, e
 }
+func gitRepositoryRoot(dir string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel").CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", protocolError("workspace_not_git_repository", msg)
+	}
+	root := strings.TrimSpace(string(out))
+	if root == "" {
+		return "", protocolError("workspace_not_git_repository", "workspace is not a Git repository")
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	return filepath.Clean(root), nil
+}
+
+func gitDefaultBranch(dir string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "git", "-C", dir, "symbolic-ref", "--short", "HEAD").Output(); err == nil {
+		if branch := strings.TrimSpace(string(out)); branch != "" {
+			return branch
+		}
+	}
+	return "main"
+}
+
+func projectResourceEntry(path string) object {
+	if _, err := gitRepositoryRoot(path); err == nil {
+		return object{"gitFolder": object{"folderUri": fileURI(path), "defaultBranch": gitDefaultBranch(path)}}
+	}
+	return object{"folderUri": fileURI(path)}
+}
+
 func (p *provider) createProject(h *hubClient, route, args object) (object, error) {
 	p.projectMu.Lock()
 	defer p.projectMu.Unlock()
@@ -452,7 +503,7 @@ func (p *provider) createProject(h *hubClient, route, args object) (object, erro
 		if !filepath.IsAbs(path) {
 			return nil, invalid("project root must be absolute")
 		}
-		resources = append(resources, object{"folderUri": fileURI(path)})
+		resources = append(resources, projectResourceEntry(path))
 	}
 	key := routeKey(route) + "/project/" + str(args["idempotencyKey"])
 	p.mu.Lock()

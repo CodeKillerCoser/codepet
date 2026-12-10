@@ -454,6 +454,7 @@ impl CodexProtocolMapper {
             );
         }
         self.append_remaining_approval_items(approvals, &emitted_approvals, &mut items);
+        deduplicate_conversation_items(&mut items);
         items
     }
 
@@ -1301,8 +1302,82 @@ fn extension<const N: usize>(entries: [(&str, Value); N]) -> ProviderExtension {
     }
 }
 
+fn conversation_item_native_id(item: &ConversationItem) -> Option<&str> {
+    match item {
+        ConversationItem::MessageConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::ReasoningConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::CommandConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::FileChangeConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::ToolConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::ApprovalConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::UnknownConversationItem(value) => Some(value.resource.native_resource_id.as_str()),
+        ConversationItem::Unrecognized(_) => None,
+    }
+}
+
+pub(crate) fn deduplicate_conversation_items(items: &mut Vec<ConversationItem>) {
+    let mut index_by_id = std::collections::HashMap::<String, usize>::new();
+    let mut deduped = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        if let Some(id) = conversation_item_native_id(&item).map(str::to_owned) {
+            if let Some(&existing_index) = index_by_id.get(&id) {
+                deduped[existing_index] = item;
+                continue;
+            }
+            index_by_id.insert(id, deduped.len());
+        }
+        deduped.push(item);
+    }
+    *items = deduped;
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deduplicate_conversation_items_keeps_latest_item_per_id_in_place() {
+        let mapper = super::CodexProtocolMapper::new(codepet_provider_sdk::ProviderInstanceRoute {
+            device_id: "d".into(),
+            provider_plugin_id: "p".into(),
+            provider_instance_id: "i".into(),
+        });
+        let first = crate::protocol::CodexTurn {
+            id: "turn-1".into(),
+            status: crate::protocol::CodexTurnStatus::Completed,
+            error: None,
+            started_at: None,
+            completed_at: None,
+            items_view: Default::default(),
+            items: vec![crate::protocol::CodexThreadItem::AgentMessage {
+                id: "item-1".into(),
+                text: "partial".into(),
+            }],
+        };
+        let second = crate::protocol::CodexTurn {
+            id: "turn-2".into(),
+            status: crate::protocol::CodexTurnStatus::Completed,
+            error: None,
+            started_at: None,
+            completed_at: None,
+            items_view: Default::default(),
+            items: vec![crate::protocol::CodexThreadItem::AgentMessage {
+                id: "item-1".into(),
+                text: "final".into(),
+            }],
+        };
+        let mut items = Vec::new();
+        mapper.append_conversation_turn_items("c", &first, &[], &mut [], &mut items);
+        mapper.append_conversation_turn_items("c", &second, &[], &mut [], &mut items);
+        super::deduplicate_conversation_items(&mut items);
+        assert_eq!(items.len(), 1);
+        let codepet_provider_sdk::ConversationItem::MessageConversationItem(msg) = &items[0] else {
+            panic!("expected message item");
+        };
+        let codepet_provider_sdk::ContentBlock::TextContentBlock(block) = &msg.contents[0] else {
+            panic!("expected text block");
+        };
+        assert_eq!(block.text, "final");
+    }
+
     #[test]
     fn intermediate_error_waits_for_terminal_and_cannot_poison_success() {
         let mapper = super::CodexProtocolMapper::new(codepet_provider_sdk::ProviderInstanceRoute {

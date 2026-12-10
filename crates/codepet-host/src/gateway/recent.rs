@@ -22,7 +22,212 @@ struct OrderedBuild {
     boundary: Option<u64>,
 }
 
+fn uses_shared_sqlite_read_state(plugin_id: &str) -> bool {
+    matches!(
+        plugin_id,
+        "dev.codepet.codex" | "dev.codepet.claude" | "dev.codepet.opencode"
+    )
+}
+
 impl ProviderGatewayService {
+    pub(super) async fn provider_uses_native_read_state(
+        &self,
+        provider_id: &str,
+    ) -> Result<bool, gateway::ProtocolError> {
+        if self.conversation_state.path().is_none() {
+            return Ok(false);
+        }
+        let runtime = self
+            .gateway_providers(None)
+            .await?
+            .into_iter()
+            .find(|runtime| runtime.summary.id == provider_id);
+        Ok(runtime.is_some_and(|runtime| runtime.provider_mark_read))
+    }
+
+    pub(super) async fn conversation_list_for_scope(
+        &self,
+        scope: &str,
+        request: gateway::ConversationListRequest,
+    ) -> Result<gateway::ConversationListResponse, gateway::ProtocolError> {
+        let project_provider_id = match &request.project_filter {
+            gateway::ConversationProjectFilter::ConversationProjectFilterProject(filter) => {
+                validate_gateway_resource(&filter.project)?;
+                Some(filter.project.provider_id.as_str())
+            }
+            _ => None,
+        };
+        if project_provider_id.is_some_and(|id| id != request.provider_id) {
+            return Err(gateway::ProtocolError {
+                code: "mismatched_provider_route".to_string(),
+                message: "conversation project filter must target the requested Provider"
+                    .to_string(),
+                retryable: false,
+                details: None,
+            });
+        }
+        let route = self.resolve_provider_route(&request.provider_id).await?;
+        let native_read_state = self
+            .provider_uses_native_read_state(&request.provider_id)
+            .await?;
+        let host_read_state = !native_read_state
+            || uses_shared_sqlite_read_state(&route.provider_plugin_id);
+        let project_filter = self.resolve_project_filter(request.project_filter).await?;
+        let snapshot_cursor = self.current_event_cursor();
+        let response = self
+            .manager
+            .conversation_list(provider::ConversationListRequest {
+                route,
+                cursor: request.cursor,
+                limit: request.limit,
+                project_filter,
+                query: None,
+                reader_scope: native_read_state.then(|| scope.to_owned()),
+            })
+            .await
+            .map_err(gateway_error)?;
+        let mut conversations = Vec::with_capacity(response.conversations.len());
+        for conversation in response.conversations {
+            let provider_read_state = conversation.read_state.clone();
+            let mut conversation = project_provider_conversation(conversation, &[]);
+            if host_read_state {
+                self.observe_conversation_summary(&conversation)?;
+            }
+            if let Some(read_state) = provider_read_state {
+                conversation.read_state = Some(read_state);
+            } else if host_read_state {
+                self.conversation_state
+                    .decorate(scope, &mut conversation)
+                    .map_err(gateway_error)?;
+            }
+            conversations.push(conversation);
+        }
+        Ok(gateway::ConversationListResponse {
+            conversations,
+            page_info: gateway::PageInfo {
+                next_cursor: response.page_info.next_cursor,
+            },
+            snapshot_cursor,
+        })
+    }
+
+    pub(super) async fn conversation_search_for_scope(
+        &self,
+        scope: &str,
+        request: gateway::ConversationSearchRequest,
+    ) -> Result<gateway::ConversationSearchResponse, gateway::ProtocolError> {
+        if request.search_term.trim().is_empty() {
+            return Err(gateway::ProtocolError {
+                code: "invalid_request".to_string(),
+                message: "conversation.search requires a non-empty searchTerm".to_string(),
+                retryable: false,
+                details: None,
+            });
+        }
+        let snapshot_cursor = self.current_event_cursor();
+        let route = self.resolve_provider_route(&request.provider_id).await?;
+        let native_read_state = self
+            .provider_uses_native_read_state(&request.provider_id)
+            .await?;
+        let host_read_state = !native_read_state
+            || uses_shared_sqlite_read_state(&route.provider_plugin_id);
+        let response = self
+            .manager
+            .conversation_search(provider::ConversationSearchRequest {
+                route,
+                search_term: request.search_term,
+                cursor: request.cursor,
+                limit: request.limit,
+            })
+            .await
+            .map_err(gateway_error)?;
+        let mut conversations = Vec::with_capacity(response.conversations.len());
+        for conversation in response.conversations {
+            let provider_read_state = conversation.read_state.clone();
+            let mut conversation = project_provider_conversation(conversation, &[]);
+            if host_read_state {
+                self.observe_conversation_summary(&conversation)?;
+            }
+            if let Some(read_state) = provider_read_state {
+                conversation.read_state = Some(read_state);
+            } else if host_read_state {
+                self.conversation_state
+                    .decorate(scope, &mut conversation)
+                    .map_err(gateway_error)?;
+            }
+            conversations.push(conversation);
+        }
+        Ok(gateway::ConversationSearchResponse {
+            conversations,
+            page_info: gateway::PageInfo {
+                next_cursor: response.page_info.next_cursor,
+            },
+            snapshot_cursor,
+        })
+    }
+
+    pub(super) async fn conversation_get_for_scope(
+        &self,
+        scope: &str,
+        request: gateway::ConversationGetRequest,
+    ) -> Result<gateway::ConversationGetResponse, gateway::ProtocolError> {
+        let initial_page = request.cursor.is_none();
+        let snapshot_cursor = self.current_event_cursor();
+        let provider_id = request.conversation.provider_id.clone();
+        let conversation = self.resolve_resource(request.conversation).await?;
+        let native_read_state = self.provider_uses_native_read_state(&provider_id).await?;
+        let host_read_state = !native_read_state
+            || uses_shared_sqlite_read_state(&conversation.provider_plugin_id);
+        let response = self
+            .manager
+            .conversation_get(provider::ConversationGetRequest {
+                conversation,
+                cursor: request.cursor,
+                limit: request.limit,
+            })
+            .await
+            .map_err(gateway_error)?;
+        let provider_read_state = response.conversation.read_state.clone();
+        let mut conversation = project_provider_conversation(response.conversation, &response.items);
+        let items = response.items;
+        if host_read_state {
+            self.observe_conversation_summary(&conversation)?;
+            if self
+                .conversation_state
+                .observe_detail(&conversation.resource, &items)
+                .map_err(gateway_error)?
+                .is_some()
+            {
+                self.invalidate_recent(&conversation.resource.provider_id)?;
+            }
+        }
+        if let Some(read_state) = provider_read_state {
+            conversation.read_state = Some(read_state);
+        } else if host_read_state {
+            self.conversation_state
+                .decorate(scope, &mut conversation)
+                .map_err(gateway_error)?;
+        }
+        let turns = if initial_page {
+            Some(
+                self.conversation_state
+                    .recent_turn_failures(&conversation.resource)
+                    .map_err(gateway_error)?,
+            )
+        } else {
+            None
+        };
+        Ok(gateway::ConversationGetResponse {
+            turns,
+            conversation,
+            items,
+            page_info: response.page_info.map(|page_info| gateway::PageInfo {
+                next_cursor: page_info.next_cursor,
+            }),
+            snapshot_cursor,
+        })
+    }
+
     pub(super) async fn mark_read_for_scope(
         &self,
         scope: &str,
@@ -30,14 +235,7 @@ impl ProviderGatewayService {
     ) -> Result<gateway::ConversationMarkReadResponse, gateway::ProtocolError> {
         validate_gateway_resource(&request.conversation)?;
         let provider_id = request.conversation.provider_id.clone();
-        let runtime = self
-            .gateway_providers(None)
-            .await?
-            .into_iter()
-            .find(|runtime| runtime.summary.id == provider_id);
-        let read_state = if self.conversation_state.path().is_some()
-            && runtime.is_some_and(|runtime| runtime.provider_mark_read)
-        {
+        let read_state = if self.provider_uses_native_read_state(&provider_id).await? {
             let conversation = self.resolve_resource(request.conversation).await?;
             self.manager
                 .conversation_mark_read(provider::ConversationMarkReadRequest {

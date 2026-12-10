@@ -6,11 +6,84 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	loginPathOnce sync.Once
+	loginPathVal  string
+)
+
+// GUI-launched macOS apps receive a minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin),
+// causing agent shell commands (go, docker, opencode, etc.) to fail when an
+// owned `agy --hub` runs. Enrich PATH with the user's login shell PATH.
+func hubProcessEnvironment() []string {
+	env := hubProxyEnvironment()
+	currentPath := ""
+	for _, entry := range env {
+		if v, ok := strings.CutPrefix(entry, "PATH="); ok {
+			currentPath = v
+			break
+		}
+	}
+	merged := mergeLoginPath(currentPath, resolveLoginShellPath(), defaultMacOSPathFallbacks())
+	if merged == "" || merged == currentPath {
+		return env
+	}
+	return withProxyEnv(env, []string{"PATH=" + merged})
+}
+
+func resolveLoginShellPath() string {
+	loginPathOnce.Do(func() {
+		shell := strings.TrimSpace(os.Getenv("SHELL"))
+		if shell == "" {
+			shell = "/bin/zsh"
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, shell, "-lc", `printf '%s' "$PATH"`).Output()
+		if err == nil {
+			loginPathVal = strings.TrimSpace(string(out))
+		}
+	})
+	return loginPathVal
+}
+
+func defaultMacOSPathFallbacks() []string {
+	var paths []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		paths = append(paths, filepath.Join(home, ".local", "bin"), filepath.Join(home, "go", "bin"))
+	}
+	paths = append(paths, "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin")
+	return paths
+}
+
+func mergeLoginPath(current, login string, fallbacks []string) string {
+	seen := map[string]bool{}
+	var parts []string
+	add := func(raw string) {
+		for _, entry := range strings.Split(raw, string(os.PathListSeparator)) {
+			entry = strings.TrimSpace(entry)
+			if entry == "" || seen[entry] {
+				continue
+			}
+			seen[entry] = true
+			parts = append(parts, entry)
+		}
+	}
+	// Prefer login shell PATH first (matches user terminal precedence), then current PATH and standard fallbacks.
+	add(login)
+	add(current)
+	for _, fb := range fallbacks {
+		add(fb)
+	}
+	return strings.Join(parts, string(os.PathListSeparator))
+}
 
 // Finder-launched applications need not inherit the proxy variables of a shell.
 func hubProxyEnvironment() []string {
