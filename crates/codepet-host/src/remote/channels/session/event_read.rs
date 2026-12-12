@@ -29,24 +29,62 @@ impl PageFence {
         }
         false
     }
+
+    pub(super) fn is_retry(&self, after_cursor: &str) -> bool {
+        self.last
+            .as_ref()
+            .is_some_and(|(after, through, _)| after == after_cursor && through != after_cursor)
+    }
 }
 
 pub(super) async fn respond(
     reader: Arc<ProviderGatewayService>,
     request: gateway::ProtocolRequest,
     fence: Arc<Mutex<PageFence>>,
+    snapshot_fences: Arc<Mutex<snapshot_fence::SnapshotFences>>,
     links: Arc<Mutex<SessionTraceLinks>>,
     active: Arc<AtomicBool>,
     outbound: mpsc::Sender<GatewayFrame>,
     mut stop: watch::Receiver<bool>,
 ) -> bool {
-    let gateway::ProtocolRequest::EventRead { params, .. } = &request else {
+    let gateway::ProtocolRequest::EventRead {
+        jsonrpc,
+        id,
+        params,
+    } = request
+    else {
         return false;
     };
     let after = params.after_cursor.clone();
-    let mut response = tokio::select! {
+    let is_retry = fence.lock().unwrap().is_retry(&after);
+    if !is_retry {
+        if let Ok(mut fences) = snapshot_fences.lock() {
+            fences.prune_through(&after);
+        }
+    }
+    let read_result = tokio::select! {
         _ = stop.changed() => return true,
-        response = gateway::dispatch(reader.as_ref(), request) => response,
+        result = reader.read_events_filtered(params, |event, seq| {
+            snapshot_fences
+                .lock()
+                .ok()
+                .is_none_or(|fences| !fences.should_skip(event, seq))
+        }) => result,
+    };
+    let mut response = match read_result {
+        Ok(page) => match serde_json::to_value(page) {
+            Ok(result) => gateway::JsonRpcResponse {
+                jsonrpc,
+                id: Some(id),
+                response: gateway::JsonRpcResponsePayload::Ok { result },
+            },
+            Err(error) => json_rpc_error_response(
+                jsonrpc,
+                Some(id),
+                protocol_error("gateway_event_encoding_failed", error.to_string(), false),
+            ),
+        },
+        Err(error) => json_rpc_error_response(jsonrpc, Some(id), error),
     };
     if !active.load(Ordering::SeqCst) {
         response = json_rpc_error_response(

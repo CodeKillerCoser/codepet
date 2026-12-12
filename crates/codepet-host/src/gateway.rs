@@ -165,12 +165,16 @@ impl ProviderGatewayService {
         }
         conversation_state.configure(manager.provider_state_paths()?)?;
         let input_queue = conversation_state.path().map(crate::input_queue::InputQueueStore::open).transpose()?;
+        let event_bus = match conversation_state.path().and_then(|path| path.parent()) {
+            Some(parent) => GatewayEventBus::with_cache_dir(event_capacity, parent.join("event-cache")),
+            None => GatewayEventBus::new(event_capacity),
+        };
         let updates = manager.take_updates()?;
         Ok(Self {
             terminals: crate::terminal::TerminalManager::new(),
             notice_activator: Mutex::new(None),
             manager,
-            events: Arc::new(GatewayEventBus::new(event_capacity)),
+            events: Arc::new(event_bus),
             provider_inventory: AsyncMutex::new(provider_inventory::Inventory::default()),
             updates: Mutex::new(Some(updates)),
             forwarding_started: AtomicBool::new(false),
@@ -310,6 +314,27 @@ impl ProviderGatewayService {
         after_cursor: Option<&str>,
     ) -> Result<GatewayEventSubscription, gateway::ProtocolError> {
         self.events.subscribe_local(after_cursor)
+    }
+
+    pub(crate) async fn read_events_filtered<F>(
+        &self,
+        request: gateway::EventReadRequest,
+        keep: F,
+    ) -> Result<gateway::EventReadResponse, gateway::ProtocolError>
+    where
+        F: Fn(&gateway::ProtocolEvent, u64) -> bool + Sync,
+    {
+        if self.provider_inventory.lock().await.epoch != request.inventory_epoch {
+            return Err(gateway::ProtocolError {
+                code: "gateway_epoch_changed".into(),
+                message: "Event cursor belongs to a different Host lifetime".into(),
+                retryable: true,
+                details: None,
+            });
+        }
+        self.events
+            .read_filtered(&request.after_cursor, request.until_cursor.as_deref(), keep)
+            .await
     }
 
 

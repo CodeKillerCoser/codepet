@@ -55,10 +55,27 @@ pub(super) struct GatewayEventBus {
 
 impl GatewayEventBus {
     pub(super) fn new(capacity: usize) -> Self {
+        Self::with_disk_config(capacity, blocks::DiskCacheConfig::default())
+    }
+
+    pub(super) fn with_cache_dir(capacity: usize, cache_dir: std::path::PathBuf) -> Self {
+        Self::with_disk_config(
+            capacity,
+            blocks::DiskCacheConfig {
+                root_dir: Some(cache_dir),
+                ..blocks::DiskCacheConfig::default()
+            },
+        )
+    }
+
+    fn with_disk_config(capacity: usize, disk_config: blocks::DiskCacheConfig) -> Self {
         let capacity = capacity.max(1);
         Self {
             capacity,
-            state: Mutex::new(GatewayEventState::default()),
+            state: Mutex::new(GatewayEventState {
+                blocks: blocks::Blocks::new(disk_config),
+                ..GatewayEventState::default()
+            }),
             changed: tokio::sync::watch::channel(0).0,
             remote_sender: broadcast::channel(capacity).0,
             local_sender: broadcast::channel(capacity).0,

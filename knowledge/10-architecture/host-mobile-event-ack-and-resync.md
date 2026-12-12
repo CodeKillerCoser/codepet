@@ -16,9 +16,17 @@
 
 ## 公共缓存与缺口
 
-公共主窗口按原顺序淘汰，淘汰的事件按序编码进约 64 KiB 的内存块。未满的尾块也可读。预算为全 Host 共享 32 MiB，按块创建时间固定保留最多 60 秒。读写及 Host 定时任务均检查过期，离线手机不能延长寿命。在这个模式下单条超出页预算的事件也触发刷新。可信本地 Notice 使用自己的窗口，远程页不会包含它们。
+公共主窗口按原顺序淘汰，淘汰的事件按序写入宿主本地的**分段磁盘缓存文件队列**（`event-cache/run-*/seg-*.log`，每段约 16 MiB，带 `seq + len + crc32` 校验与每 32 条一个偏移的内存稀疏索引，运行期总配额 256 MiB，单段按创建时间保留最多 15 分钟）。读取走操作系统 Page Cache 顺序/偏移读，避免在 Rust 堆上堆积大体积历史事件；超出配额或过期时直接删除最老整段文件，启动时清理其他进程的过期残留目录，退出时回收本次目录。若磁盘读写出错或 CRC 校验失败，立即失效受影响范围并退回刷新，绝不崩溃或返回损坏载荷。单条超出 32 KiB 页预算的事件仍触发刷新。可信本地 Notice 使用自己的窗口，远程页不会包含它们。
 
 Host 记录实际丢失的最后一个公共游标，允许本地事件造成序号间隔。若缓存被淘汰、过期或 Provider 移除、generation 更换使旧数据失效，旧边界可能失去覆盖。Host 返回空页和新的检查点，置 `hasMore=true`、`refreshRequired=true`。第一版采用公共范围失效，因此一个来源的缺口也可能使其他来源的已打开视图需要刷新。
+
+## 原生快照与未消费队列对账（单事实源）
+
+Provider 原生存储是唯一持久事实源，磁盘缓存队列只作临时传输缓冲。当客户端在同一会话内执行首页 `conversation.get`（`cursor=None`）或 `conversation.resume` 拉取原生会话时，Host 在拉取前记录 `snapshotCursor`、拉取后记录 `responseCursor` 及快照内各 `item` 的终态/非空文本状态，并在该连接的 `event.read` / `event.subscribe` 投递时按三段切分：
+
+- **`seq <= snapshotCursor`**：该会话已被原生快照覆盖的会话正文/状态事件（`turn.outputDelta`、`conversation.itemUpserted`、`turn.upserted`、`conversation.upserted`、`conversation.activityChanged`）直接跳过，同时正常推进 `throughCursor`，且不影响其他会话、审批和输入队列事件。
+- **`snapshotCursor < seq <= responseCursor`（拉取重叠窗口）**：幂等全量事件（`itemUpserted`、`turnUpserted`、`conversationUpserted`）继续投递，但禁止把快照里已是终态的 `item` 回退成 `running`/`pending`；对于非幂等 `turn.outputDelta`，若快照内该 `item` 已是终态或已含非空文本则抑制重叠增量以防重字，若快照未落盘该 `item` 则保留增量。
+- **`seq > responseCursor`**：全量正常投递；待客户端游标确认推进过 `responseCursor` 后自动清理围栏。
 
 ## 手机上的恢复
 

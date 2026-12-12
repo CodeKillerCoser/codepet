@@ -149,7 +149,7 @@ fn expired_evicted_history_requires_refresh_and_new_checkpoint_resumes() {
         .lock()
         .unwrap()
         .blocks
-        .prune(std::time::Instant::now() + Duration::from_secs(61));
+        .prune(std::time::Instant::now() + blocks::DEFAULT_TTL + Duration::from_secs(1));
     let expired = bus.page(0, None).unwrap();
     assert!(expired.refresh_required && expired.has_more && expired.events.is_empty());
     assert_eq!(expired.through_cursor, event_cursor(6));
@@ -197,16 +197,117 @@ fn pinned_second_page_excludes_events_published_after_the_first_read() {
 
 #[test]
 fn byte_pressure_expires_old_blocks_while_recent_cursors_can_still_replay() {
-    let bus = GatewayEventBus::new(1);
+    let bus = GatewayEventBus::with_disk_config(
+        1,
+        blocks::DiskCacheConfig {
+            root_dir: None,
+            segment_bytes: 256 * 1024,
+            max_bytes: 1024 * 1024,
+            ttl: blocks::DEFAULT_TTL,
+        },
+    );
     let mut chunk = business();
     if let gateway::ProtocolEvent::TurnOutputDelta { params, .. } = &mut chunk {
         params.payload.delta = "x".repeat(30 * 1024);
     }
-    for _ in 0..1200 {
+    for _ in 0..60 {
         bus.publish(chunk.clone()).unwrap();
     }
     assert!(bus.page(0, None).unwrap().refresh_required);
-    let recent = bus.page(1198, None).unwrap();
+    let recent = bus.page(58, None).unwrap();
     assert!(!recent.refresh_required && recent.has_more);
-    assert_eq!(recent.through_cursor, event_cursor(1199));
+    assert_eq!(recent.through_cursor, event_cursor(59));
+}
+
+#[test]
+fn disk_segments_roll_across_files_evict_oldest_and_clean_up_on_drop() {
+    let run_dir = {
+        let bus = GatewayEventBus::with_disk_config(
+            2,
+            blocks::DiskCacheConfig {
+                root_dir: None,
+                segment_bytes: 4 * 1024,
+                max_bytes: 12 * 1024,
+                ttl: blocks::DEFAULT_TTL,
+            },
+        );
+        let mut chunk = business();
+        if let gateway::ProtocolEvent::TurnOutputDelta { params, .. } = &mut chunk {
+            params.payload.delta = "a".repeat(1024);
+        }
+        for _ in 0..24 {
+            bus.publish(chunk.clone()).unwrap();
+        }
+        let state = bus.state.lock().unwrap();
+        let dir = state.blocks.run_dir().expect("disk cache dir created").to_path_buf();
+        let segments = state.blocks.segment_paths();
+        assert!(segments.len() >= 2, "expected multiple rolled segment files");
+        for path in &segments {
+            assert!(path.exists(), "active segment file must exist on disk");
+        }
+        drop(state);
+
+        // Oldest segments evicted by 12 KiB quota; recent tail still replays across segments.
+        assert!(bus.page(0, None).unwrap().refresh_required);
+        let tail = bus.page(20, None).unwrap();
+        assert!(!tail.refresh_required);
+        assert_eq!(tail.events.len(), 4);
+        dir
+    };
+    assert!(!run_dir.exists(), "disk cache directory must be cleaned up on drop");
+}
+
+#[test]
+fn corrupted_disk_segment_crc_triggers_safe_refresh_without_panicking() {
+    let bus = GatewayEventBus::new(2);
+    for _ in 0..10 {
+        bus.publish(business()).unwrap();
+    }
+    let seg_path = bus.state.lock().unwrap().blocks.segment_paths()[0].clone();
+    let mut raw = std::fs::read(&seg_path).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 0xFF;
+    std::fs::write(&seg_path, raw).unwrap();
+
+    let page = bus.page(0, None).unwrap();
+    assert!(page.refresh_required && page.events.is_empty());
+    assert_eq!(page.through_cursor, event_cursor(10));
+}
+
+#[test]
+fn page_filtered_skips_superseded_conversation_events_in_one_roundtrip() {
+    let bus = GatewayEventBus::new(2);
+    let make_for = |conv_id: &str| {
+        let mut ev = business();
+        if let gateway::ProtocolEvent::TurnOutputDelta { params, .. } = &mut ev {
+            params.payload.conversation.native_resource_id = conv_id.into();
+        }
+        ev
+    };
+    for _ in 0..15 {
+        bus.publish(make_for("conv-a")).unwrap();
+    }
+    bus.publish(make_for("conv-b")).unwrap();
+    for _ in 0..5 {
+        bus.publish(make_for("conv-a")).unwrap();
+    }
+
+    // Skip conv-a events with seq <= 18 (superseded by native conversation.get snapshot at event-18).
+    let page = bus
+        .page_filtered(0, None, |event, seq| match event {
+            gateway::ProtocolEvent::TurnOutputDelta { params, .. }
+                if params.payload.conversation.native_resource_id == "conv-a" && seq <= 18 =>
+            {
+                false
+            }
+            _ => true,
+        })
+        .unwrap();
+    assert!(!page.refresh_required);
+    assert!(!page.has_more);
+    assert_eq!(page.through_cursor, event_cursor(21));
+    // Expected: conv-b (seq=16) + conv-a (seq=19, 20, 21) = 4 events in a single roundtrip!
+    assert_eq!(page.events.len(), 4);
+    assert_eq!(page.events[0]["params"]["eventCursor"], json!(event_cursor(16)));
+    assert_eq!(page.events[1]["params"]["eventCursor"], json!(event_cursor(19)));
 }

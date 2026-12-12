@@ -1,4 +1,5 @@
 mod event_read;
+mod snapshot_fence;
 use crate::{ProviderGatewayService, RemoteAccessManager, RemoteCredential};
 use codepet_gateway_sdk as gateway;
 use codepet_channel_control_sdk::{ControlPrepare, ControlActivate};
@@ -353,6 +354,7 @@ pub(crate) async fn run_gateway_channel(
     let (outbound_tx, outbound_rx) = mpsc::channel::<GatewayFrame>(OUTBOUND_QUEUE_CAPACITY);
     let (request_tx, request_rx) = mpsc::channel::<GatewayRequestDelivery>(REQUEST_QUEUE_CAPACITY);
     let trace_links = Arc::new(Mutex::new(SessionTraceLinks::default()));
+    let snapshot_fences = Arc::new(Mutex::new(snapshot_fence::SnapshotFences::default()));
     let (stop_tx, _) = watch::channel(false);
     let (writer_done_tx, mut writer_done) = watch::channel(false);
     let (transport_failed_tx, mut transport_failed) = watch::channel(false);
@@ -374,6 +376,7 @@ pub(crate) async fn run_gateway_channel(
         transport_failed_tx.clone(),
         stop_tx.subscribe(),
         trace_links.clone(),
+        snapshot_fences.clone(),
         admission.clone(),
         control_diagnostic.clone(),
     ));
@@ -659,7 +662,7 @@ pub(crate) async fn run_gateway_channel(
             }
             reading_events = true;
             let response = event_read::respond(gateway.clone(), request, page_fence.clone(),
-                trace_links.clone(), admission.lock().unwrap().clone(), outbound_tx.clone(), stop_tx.subscribe());
+                snapshot_fences.clone(), trace_links.clone(), admission.lock().unwrap().clone(), outbound_tx.clone(), stop_tx.subscribe());
             let failed = transport_failed_tx.clone();
             event_task = Some(tokio::spawn(async move {
                 if !response.await { let _ = failed.send(true); }
@@ -714,6 +717,7 @@ pub(crate) async fn run_gateway_channel(
             let event_outbound = outbound_tx.clone();
             let event_transport_failed = transport_failed_tx.clone();
             let event_trace_links = trace_links.clone();
+            let event_snapshot_fences = snapshot_fences.clone();
             let mut event_stop = stop_tx.subscribe();
             event_task = Some(tokio::spawn(async move {
                 loop {
@@ -737,6 +741,19 @@ pub(crate) async fn run_gateway_channel(
                             break;
                         }
                     };
+                    if let Some(seq) = snapshot_fence::parse_event_seq(event.event_cursor()) {
+                        let skip = event_snapshot_fences
+                            .lock()
+                            .ok()
+                            .is_some_and(|mut fences| {
+                                let skip = fences.should_skip(&event, seq);
+                                fences.prune_through(event.event_cursor());
+                                skip
+                            });
+                        if skip {
+                            continue;
+                        }
+                    }
                     let trace_context = event_trace_links
                         .lock()
                         .ok()
@@ -833,6 +850,7 @@ async fn run_gateway_requests(
     transport_failed: watch::Sender<bool>,
     mut stop: watch::Receiver<bool>,
     trace_links: Arc<Mutex<SessionTraceLinks>>,
+    snapshot_fences: Arc<Mutex<snapshot_fence::SnapshotFences>>,
     admission: Arc<Mutex<Arc<AtomicBool>>>,
     diagnostic: Arc<super::webrtc::diagnostics::Diagnostic>,
 ) {
@@ -862,6 +880,7 @@ async fn run_gateway_requests(
                 let request_transport_failed = transport_failed.clone();
                 let mut request_stop = stop.clone();
                 let request_trace_links = trace_links.clone();
+                let request_snapshot_fences = snapshot_fences.clone();
                 let request_diagnostic = diagnostic.clone();
                 tasks.spawn(async move {
                     let GatewayRequestDelivery {
@@ -912,6 +931,10 @@ async fn run_gateway_requests(
                             &response,
                             trace_context.as_ref(),
                         );
+                    }
+                    let response_cursor = request_gateway.current_event_cursor();
+                    if let Ok(mut fences) = request_snapshot_fences.lock() {
+                        fences.observe_response(&trace_request, &response, &response_cursor);
                     }
                     write_trace_record(
                         "gateway.rpc.completed",

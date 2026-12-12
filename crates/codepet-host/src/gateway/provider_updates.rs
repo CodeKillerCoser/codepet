@@ -26,10 +26,21 @@ impl Workers {
                 let (sender, mut receiver) = mpsc::unbounded_channel();
                 let handler = self.handler.clone();
                 let task = tokio::spawn(async move {
-                    while let Some(value) = receiver.recv().await {
+                    while let Some(first) = receiver.recv().await {
+                        let mut batch = vec![first];
+                        while batch.len() < 32 {
+                            match receiver.try_recv() {
+                                Ok(next) => batch.push(next),
+                                Err(_) => break,
+                            }
+                        }
                         let handler = handler.clone();
-                        if let Err(error) =
-                            tokio::task::spawn_blocking(move || handler(value)).await
+                        if let Err(error) = tokio::task::spawn_blocking(move || {
+                            for value in batch {
+                                handler(value);
+                            }
+                        })
+                        .await
                         {
                             eprintln!("Provider update handler failed: {error}");
                         }
