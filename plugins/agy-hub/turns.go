@@ -84,6 +84,7 @@ func (p *provider) startTurn(params object) (object, error) {
 		p.mu.Unlock()
 		return nil, e
 	}
+	c.desktop.stop()
 	p.turnOwners[sid] = c
 	p.mu.Unlock()
 	accepted := false

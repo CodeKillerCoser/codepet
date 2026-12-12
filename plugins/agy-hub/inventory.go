@@ -88,6 +88,7 @@ func (p *provider) refreshNative(route object, force bool) error {
 			continue
 		}
 		seen[n.ID] = true
+		advanced := c != nil && n.Steps != c.Native.Steps
 
 		if c == nil {
 			title := n.Title
@@ -151,9 +152,11 @@ func (p *provider) refreshNative(route object, force bool) error {
 			}
 			p.emit("event.conversationUpserted", object{"conversation": c.Value})
 		}
+		p.syncDesktopLocked(c, a, advanced)
 	}
 	for key, c := range p.conversations {
 		if routeKey(c.Route) == routeKey(route) && c.Native.Stamp != "" && !seen[c.Native.ID] && c.active == nil {
+			c.desktop.release()
 			delete(p.conversations, key)
 			changed = true
 			p.emit("event.conversationDeleted", object{"conversation": full(c.Route, c.Native.ID)})
@@ -165,6 +168,7 @@ func (p *provider) refreshNative(route object, force bool) error {
 	}
 	return nil
 }
+
 // maybeHandOffToExternalHub switches from an owned spawned `agy --hub` to an
 // external Hub (such as Antigravity.app's language_server) as soon as one
 // appears and no owned turn is active, preventing split-brain access to the
@@ -214,6 +218,9 @@ func (p *provider) maybeHandOffToExternalHub() {
 	}
 	p.client = next
 	for _, c := range p.conversations {
+		if c.desktop.hub == old {
+			c.desktop.stop()
+		}
 		if c.Loaded == old.generation {
 			c.Loaded = ""
 		}

@@ -16,7 +16,7 @@ import (
 )
 
 const pluginID = "dev.codepet.agy.hub"
-const version = "0.1.2"
+const version = "0.1.3"
 
 func newID() string {
 	b := make([]byte, 16)
@@ -66,6 +66,8 @@ type conversation struct {
 	LocalTitle        bool                    `json:"localTitle,omitempty"`
 	op                sync.Mutex
 	active            *activeTurn
+	stepRefs          []stepRef
+	desktop           desktopObservation
 }
 type activeTurn struct {
 	submitted     chan struct{}
@@ -354,9 +356,11 @@ func (p *provider) handle(method string, params object) (object, error) {
 	case "conversation.markRead":
 		return p.markReadLocked(params)
 	case "conversation.releaseInteraction":
-		if _, e := p.conversationLocked(obj(params["conversation"])); e != nil {
+		c, e := p.conversationLocked(obj(params["conversation"]))
+		if e != nil {
 			return nil, e
 		}
+		c.desktop.release()
 		return object{"released": true}, nil
 	default:
 		return nil, &rpcError{Code: -32601, Message: "unsupported method: " + method}
@@ -372,6 +376,9 @@ func (p *provider) shutdown() {
 		close(p.stopPoll)
 	}
 	p.stopping = true
+	for _, c := range p.conversations {
+		c.desktop.release()
+	}
 	p.mu.Unlock()
 	p.lifecycle.Lock()
 	defer p.lifecycle.Unlock()

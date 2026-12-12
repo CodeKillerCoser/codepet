@@ -90,6 +90,40 @@ func stepError(step object) string {
 	}
 	return firstText(str(details["shortError"]), str(details["userErrorMessage"]), str(details["modelErrorMessage"]))
 }
+
+// Both snapshots and subscription frames must use the same stable item IDs.
+func projectStep(c *conversation, turn object, tid, id string, step object, duplicateUser bool) object {
+	u := obj(step["userInput"])
+	var item object
+	switch step["type"] {
+	case "CORTEX_STEP_TYPE_USER_INPUT":
+		itemID := tid + "-user"
+		if c.Steered[str(u["clientMessageId"])] != "" || duplicateUser {
+			itemID = id
+		}
+		item = messageItem(c, turn, itemID, "message", "user", userText(u))
+	case "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+		v := obj(step["plannerResponse"])
+		reply := firstText(str(v["modifiedResponse"]), str(v["response"]))
+		if reply != "" {
+			item = messageItem(c, turn, id, "message", "assistant", reply)
+		}
+	case "CORTEX_STEP_TYPE_ERROR_MESSAGE":
+		if msg := stepError(step); msg != "" {
+			item = object{"resource": routed(c.Route, id), "conversation": c.Value["resource"], "turn": turn["resource"], "kind": "unknown", "title": msg}
+			item["status"] = "failed"
+			if c.active == nil || obj(c.active.value["resource"])["nativeResourceId"] != tid {
+				turn["status"] = "failed"
+				turn["error"] = object{"code": "hub_execution_failed", "message": msg, "retryable": false}
+			}
+		}
+	}
+	if item == nil {
+		item = toolItem(c, turn, id, step)
+	}
+	return item
+}
+
 func (p *provider) historyFromSteps(c *conversation, steps []any, publish bool) {
 	sid := str(obj(c.Value["resource"])["nativeResourceId"])
 	previous := map[string]object{}
@@ -104,6 +138,7 @@ func (p *provider) historyFromSteps(c *conversation, steps []any, publish bool) 
 	items := []object{}
 	seenTurns := map[string]object{}
 	seenItems := map[string]bool{}
+	refs := make([]stepRef, len(steps))
 	var turn object
 	var tid string
 	for index, raw := range steps {
@@ -135,33 +170,8 @@ func (p *provider) historyFromSteps(c *conversation, steps []any, publish bool) 
 				}
 			}
 		}
-		var item object
-		switch typ {
-		case "CORTEX_STEP_TYPE_USER_INPUT":
-			itemID := tid + "-user"
-			if c.Steered[str(u["clientMessageId"])] != "" || seenItems[itemID] {
-				itemID = id
-			}
-			item = messageItem(c, turn, itemID, "message", "user", userText(u))
-		case "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-			v := obj(step["plannerResponse"])
-			reply := firstText(str(v["modifiedResponse"]), str(v["response"]))
-			if reply != "" {
-				item = messageItem(c, turn, id, "message", "assistant", reply)
-			}
-		case "CORTEX_STEP_TYPE_ERROR_MESSAGE":
-			if msg := stepError(step); msg != "" {
-				item = object{"resource": routed(c.Route, id), "conversation": c.Value["resource"], "turn": turn["resource"], "kind": "unknown", "title": msg}
-				item["status"] = "failed"
-				if c.active == nil || obj(c.active.value["resource"])["nativeResourceId"] != tid {
-					turn["status"] = "failed"
-					turn["error"] = object{"code": "hub_execution_failed", "message": msg, "retryable": false}
-				}
-			}
-		}
-		if item == nil {
-			item = toolItem(c, turn, id, step)
-		}
+		item := projectStep(c, turn, tid, id, step, seenItems[tid+"-user"])
+		refs[index] = stepRef{turnID: tid, item: item}
 		if item != nil {
 			k := str(obj(item["resource"])["nativeResourceId"])
 			if seenItems[k] {
@@ -197,6 +207,7 @@ func (p *provider) historyFromSteps(c *conversation, steps []any, publish bool) 
 			}
 		}
 	}
+	c.stepRefs = refs
 	c.Items = items
 	c.Turns = turns
 }

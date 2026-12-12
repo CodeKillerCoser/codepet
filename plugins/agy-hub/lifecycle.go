@@ -107,6 +107,9 @@ func (p *provider) stopInstance(params object, destroy bool) (object, error) {
 	}
 	cancels := []cancellation{}
 	for _, c := range p.conversations {
+		if routeKey(c.Route) == routeKey(route) {
+			c.desktop.release()
+		}
 		if routeKey(c.Route) == routeKey(route) && c.active != nil {
 			c.active.interrupt = true
 			cancels = append(cancels, cancellation{str(obj(c.Value["resource"])["nativeResourceId"]), c.active})
@@ -154,6 +157,9 @@ func (p *provider) onClosed(a *hubClient) {
 	for _, c := range p.conversations {
 		if c.active != nil && c.active.client == a {
 			p.finishLocked(c, "failed", errors.New("agy Hub process exited; accepted input was not retried"))
+		}
+		if c.desktop.hub == a {
+			c.desktop.stop()
 		}
 		if c.Loaded == a.generation {
 			c.Loaded = ""
@@ -629,6 +635,10 @@ func (p *provider) acquire(params object) (object, error) {
 		if e = p.saveLocked(); e != nil {
 			return nil, e
 		}
+	}
+	if p.client == a && !p.stopping {
+		c.desktop.interested = true
+		p.syncDesktopLocked(c, a, true)
 	}
 	return object{"selection": clone(sel)}, nil
 }
