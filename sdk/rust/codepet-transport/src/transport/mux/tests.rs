@@ -319,3 +319,69 @@ async fn receiver_enforces_declared_budget_and_connection_recovers() {
         .unwrap();
     assert!(task.await.unwrap().is_ok());
 }
+
+#[tokio::test]
+async fn holding_more_than_small_stream_slots_of_received_messages_does_not_fail_receive_lane() {
+    let ((host, mut host_incoming, _hd), (server, _, _sd)) = pair().await;
+    let sender = tokio::spawn(async move {
+        for i in 0..40usize {
+            server
+                .send_event(json!({"event": "turnOutputDelta", "seq": i}))
+                .await
+                .unwrap();
+        }
+    });
+    let mut retained = Vec::with_capacity(40);
+    for i in 0..40usize {
+        let mut stream = tokio::time::timeout(Duration::from_secs(5), host_incoming.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let message = stream.receive().await.unwrap();
+        assert_eq!(message.message["seq"], json!(i));
+        stream.acknowledge().await.unwrap();
+        // Retain every decoded message + byte permit (simulating Host's 64-slot downstream queue)
+        // well past the 16 small_streams concurrency limit.
+        retained.push(message);
+    }
+    sender.await.unwrap();
+    assert_eq!(host.receive.lanes[1].slots.available_permits(), 16);
+    assert!(host.receive.lanes[1].bytes.available_permits() < 1024 * 1024);
+    drop(retained);
+    assert_eq!(host.receive.lanes[1].bytes.available_permits(), 1024 * 1024);
+}
+
+#[tokio::test]
+async fn inbound_stream_burst_over_64_does_not_kill_mux_driver() {
+    let ((host, _, mut host_driver), (_server, mut incoming, mut server_driver)) = pair().await;
+    let mut openers = Vec::new();
+    for i in 0..80usize {
+        let h = host.clone();
+        openers.push(tokio::spawn(async move {
+            let mut stream = h.open_stream().await?;
+            stream.write_all(&[i as u8]).await.map_err(TransportError::new)?;
+            stream.close().await.map_err(TransportError::new)?;
+            Ok::<_, TransportError>(())
+        }));
+    }
+    // Pause consumer briefly so streams accumulate in the driver queue without killing it.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!server_driver.is_finished(), "server driver must not fail on >64 inbound streams");
+    assert!(!host_driver.is_finished(), "host driver must not fail on >64 outbound streams");
+    let mut received = 0usize;
+    while received < 80 {
+        let mut stream = tokio::time::timeout(Duration::from_secs(5), incoming.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut byte = [0u8; 1];
+        stream.stream.read_exact(&mut byte).await.unwrap();
+        received += 1;
+    }
+    for task in openers {
+        task.await.unwrap().unwrap();
+    }
+    host.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), &mut host_driver).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), &mut server_driver).await;
+}

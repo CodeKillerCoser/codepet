@@ -73,9 +73,13 @@ where R: Read + Send + 'static, W: Write + Send + 'static, P: ProtocolServer + '
         while let Some(batch) = event_rx.recv().await {
           for (event, _permit) in batch {
             if let Err(e) = event_peer.send_event(event).await {
-                if e.code == "provider_message_encode_failed" {
-                    eprintln!("Provider event rejected before body transmission: {}", e.message);
-                } else { return Err(e); }
+                if event_peer.is_closed() {
+                    return Err(e);
+                }
+                eprintln!(
+                    "Provider event dropped while connection remains open [{}]: {}",
+                    e.code, e.message
+                );
             }
           }
         }

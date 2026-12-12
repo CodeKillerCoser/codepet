@@ -54,19 +54,26 @@ fn error<C: MessageCodec>(message: impl ToString) -> C::Error {
     TransportError::new(message).into()
 }
 
-/// Keeps receive bytes and a lane slot charged until the caller releases the decoded message.
+/// Keeps receive bytes (and optional serial slot) charged until the caller releases the decoded message.
 #[derive(Debug)]
 pub struct Received<M> {
     pub message: M,
     _bytes: OwnedSemaphorePermit,
-    _slot: OwnedSemaphorePermit,
+    _slot: Option<OwnedSemaphorePermit>,
 }
 impl<M> Received<M> {
     pub(crate) fn new(message: M, bytes: OwnedSemaphorePermit, slot: OwnedSemaphorePermit) -> Self {
         Self {
             message,
             _bytes: bytes,
-            _slot: slot,
+            _slot: Some(slot),
+        }
+    }
+    pub(crate) fn with_bytes(message: M, bytes: OwnedSemaphorePermit) -> Self {
+        Self {
+            message,
+            _bytes: bytes,
+            _slot: None,
         }
     }
     pub fn into_parts(self) -> (M, MessagePermit) {
@@ -82,7 +89,7 @@ impl<M> Received<M> {
 #[derive(Debug)]
 pub struct MessagePermit {
     _bytes: OwnedSemaphorePermit,
-    _slot: OwnedSemaphorePermit,
+    _slot: Option<OwnedSemaphorePermit>,
 }
 pub struct Incoming<C: MessageCodec> {
     stream: yamux::Stream,
@@ -149,9 +156,11 @@ impl<C: MessageCodec> Connection<C> {
     {
         let mut io = Pipe { reader, writer }.compat();
         let remote = handshake::negotiate(&mut io, host, &limits).await?;
+        const MAX_NUM_STREAMS: usize = 128;
+        const MAX_QUEUED_INCOMING: usize = 128;
         let mut config = yamux::Config::default();
         // Both directions and reply streams share the connection window. Upper protocol bound is 112.
-        config.set_max_num_streams(128);
+        config.set_max_num_streams(MAX_NUM_STREAMS);
         config.set_max_connection_receive_window(Some(limits.connection_window_bytes as usize));
         config.set_split_send_size(
             remote
@@ -177,7 +186,7 @@ impl<C: MessageCodec> Connection<C> {
         );
         let (open, mut requests) =
             mpsc::channel::<oneshot::Sender<Result<yamux::Stream, C::Error>>>(64);
-        let (incoming, receiver) = mpsc::channel(64);
+        let (incoming, receiver) = mpsc::channel(MAX_NUM_STREAMS);
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let peer = Self {
             open,
@@ -189,21 +198,69 @@ impl<C: MessageCodec> Connection<C> {
         let driver_peer = peer.clone();
         let driver = tokio::spawn(async move {
             let mut pending = None;
+            let mut queued_incoming = std::collections::VecDeque::<Incoming<C>>::new();
+            let mut incoming_permit: Option<
+                Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = Result<
+                                    mpsc::OwnedPermit<Incoming<C>>,
+                                    mpsc::error::SendError<()>,
+                                >,
+                            > + Send,
+                    >,
+                >,
+            > = None;
             let progress = poll_fn(|cx| {
+                while let Some(next_incoming) = queued_incoming.pop_front() {
+                    match incoming.try_send(next_incoming) {
+                        Ok(()) => {
+                            incoming_permit = None;
+                            continue;
+                        }
+                        Err(mpsc::error::TrySendError::Full(item)) => {
+                            queued_incoming.push_front(item);
+                            let fut = incoming_permit.get_or_insert_with(|| {
+                                Box::pin(incoming.clone().reserve_owned())
+                            });
+                            match fut.as_mut().poll(cx) {
+                                Poll::Ready(Ok(permit)) => {
+                                    incoming_permit = None;
+                                    if let Some(item) = queued_incoming.pop_front() {
+                                        permit.send(item);
+                                    }
+                                    cx.waker().wake_by_ref();
+                                }
+                                Poll::Ready(Err(_)) => return Poll::Ready(Ok(())),
+                                Poll::Pending => {}
+                            }
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                    }
+                }
                 match connection.poll_next_inbound(cx) {
                     Poll::Ready(Some(Ok(stream))) => {
-                        if incoming
-                            .try_send(Incoming {
-                                stream,
-                                peer: driver_peer.clone(),
-                                control: false,
-                            })
-                            .is_err()
-                        {
-                            return Poll::Ready(Err(error::<C>(
-                                "incoming stream capacity exceeded",
-                            )));
+                        let item = Incoming {
+                            stream,
+                            peer: driver_peer.clone(),
+                            control: false,
+                        };
+                        if queued_incoming.is_empty() {
+                            match incoming.try_send(item) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(item)) => {
+                                    queued_incoming.push_back(item);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    return Poll::Ready(Ok(()));
+                                }
+                            }
+                        } else if queued_incoming.len() < MAX_QUEUED_INCOMING {
+                            queued_incoming.push_back(item);
                         }
+                        // If both `incoming` and `queued_incoming` are saturated, dropping `item`
+                        // resets only the excess stream instead of killing the Yamux connection.
                         cx.waker().wake_by_ref();
                     }
                     Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(error::<C>(e))),
@@ -241,6 +298,9 @@ impl<C: MessageCodec> Connection<C> {
 
     pub fn close(&self) {
         self.stop.send_replace(true);
+    }
+    pub fn is_closed(&self) -> bool {
+        *self.stop.borrow()
     }
     pub fn stream_timeout(&self) -> Duration {
         Duration::from_millis(
@@ -370,12 +430,15 @@ impl<C: MessageCodec> Connection<C> {
             return Err(error::<C>("declared message size exceeds receive limits"));
         }
         let lane = &self.receive.lanes[class as usize];
-        // Fail excess streams immediately: no unbounded queues retaining decoded objects.
-        let slot = lane
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| error::<C>("receive lane is full"))?;
+        // Apply bounded backpressure for active receive slots, releasing the slot once decoding
+        // completes while keeping the byte budget charged inside `Received` until downstream drops it.
+        let slot = tokio::time::timeout(
+            self.receive.idle(),
+            lane.slots.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| error::<C>("receive lane admission timed out"))?
+        .map_err(error::<C>)?;
         let bytes = tokio::time::timeout(
             self.receive.idle(),
             lane.bytes
@@ -395,13 +458,10 @@ impl<C: MessageCodec> Connection<C> {
             .await
             .map_err(error::<C>)?;
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let _worker = worker;
             let message = C::decode(&frame, decoded, class)?;
-            Ok(Received {
-                message,
-                _bytes: bytes,
-                _slot: slot,
-            })
+            Ok(Received::with_bytes(message, bytes))
         })
         .await
         .map_err(error::<C>)?

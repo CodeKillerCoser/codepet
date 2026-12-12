@@ -566,7 +566,8 @@ async fn fail_transport(
     error: ProtocolError,
 ) {
     crate::provider_diagnostics::emit("process.transport_failed", serde_json::json!({
-        "pluginId":shared.plugin_id,"pid":shared.process_id,"errorCode":error.code}));
+        "pluginId":shared.plugin_id,"pid":shared.process_id,"errorCode":error.code,
+        "cause":crate::provider_diagnostics::transport_cause(&error.message)}));
     shared.terminate(error.clone());
     let _ = control
         .send(ProcessCommand::Kill {

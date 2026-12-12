@@ -444,3 +444,47 @@ async fn mux_slow_event_consumer_keeps_one_budgeted_event_without_blocking_rpc_o
     assert!(inbound.recv().await.is_some());
     assert!(inbound.recv().await.is_none());
 }
+
+#[tokio::test]
+async fn mux_event_burst_with_retained_downstream_permits_does_not_kill_provider() {
+    let mut plugin = descriptor("dev.codepet.mux-burst");
+    plugin.env.insert("CODEPET_FAKE_MUX_EVENTS".into(), "1".into());
+    let process = PluginProcess::spawn(&plugin, options()).unwrap();
+    let mut inbound = process.take_inbound().await.unwrap();
+
+    // Emit 40 small events (> 16 small_streams) while popping each event from `inbound`
+    // (which triggers MESSAGE_EVENT_ACK, matching Manager -> HostUpdate buffering) and
+    // retaining all 40 permits downstream. Previously event #17 failed with "receive lane is full"
+    // and killed the Provider process.
+    let mut retained = Vec::with_capacity(40);
+    for _ in 0..5 {
+        let describe = process
+            .client()
+            .provider_describe(ProviderDescribeRequest {})
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "provider_describe failed during event burst: {e:?}; stderr: {:?}",
+                    process.stderr_diagnostics()
+                )
+            });
+        assert_eq!(describe.plugin.plugin_id, "dev.codepet.mux-burst");
+        for _ in 0..8 {
+            let item = tokio::time::timeout(Duration::from_secs(5), inbound.recv())
+                .await
+                .expect("timed out waiting for burst event")
+                .expect("provider transport closed during event burst");
+            retained.push(item);
+        }
+    }
+    assert_eq!(retained.len(), 40);
+    // Provider must still be healthy and responsive while all 40 permits are retained.
+    let described = process
+        .client()
+        .provider_describe(ProviderDescribeRequest {})
+        .await
+        .unwrap();
+    assert_eq!(described.plugin.plugin_id, "dev.codepet.mux-burst");
+    drop(retained);
+    assert!(process.shutdown().await.unwrap().success);
+}

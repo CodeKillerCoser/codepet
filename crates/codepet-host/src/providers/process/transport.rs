@@ -127,8 +127,37 @@ async fn run_mux(
             result=&mut driver=>return result.map_err(|e|protocol_error("provider_mux_driver_failed",e.to_string(),true))?,
             next=incoming.recv()=>{
                 let Some(mut stream)=next else { return (&mut driver).await.map_err(|e|protocol_error("provider_mux_driver_failed",e.to_string(),true))?; };
-                let received=tokio::time::timeout(peer.stream_timeout(),stream.receive()).await
-                    .map_err(|_|protocol_error("provider_event_timeout","Provider event stream expired",true))??;
+                let received = tokio::select! {
+                    result = &mut driver => return result.map_err(|e|protocol_error("provider_mux_driver_failed",e.to_string(),true))?,
+                    received = tokio::time::timeout(peer.stream_timeout(), stream.receive()) => received,
+                };
+                let received = match received {
+                    Ok(Ok(received)) => received,
+                    Ok(Err(error)) => {
+                        if !shared.is_shutting_down() {
+                            crate::provider_diagnostics::emit("process.inbound_stream_dropped", serde_json::json!({
+                                "pluginId": shared.plugin_id,
+                                "pid": shared.process_id,
+                                "stage": "receive",
+                                "errorCode": error.code,
+                                "cause": crate::provider_diagnostics::transport_cause(&error.message),
+                            }));
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        if !shared.is_shutting_down() {
+                            crate::provider_diagnostics::emit("process.inbound_stream_dropped", serde_json::json!({
+                                "pluginId": shared.plugin_id,
+                                "pid": shared.process_id,
+                                "stage": "receive_timeout",
+                                "errorCode": "provider_event_timeout",
+                                "cause": "event_stream_timeout",
+                            }));
+                        }
+                        continue;
+                    }
+                };
                 let (message,_budget)=received.into_parts();
                 match message {
                     ProviderWireMessage::Event(event)=>{
@@ -139,7 +168,21 @@ async fn run_mux(
                                 result=&mut driver=>return result.map_err(|e|protocol_error("provider_mux_driver_failed",e.to_string(),true))?,
                             }
                         }
-                        if let Err(error)=stream.acknowledge().await { if !shared.is_shutting_down() { return Err(error); } }
+                        let ack = tokio::select! {
+                            result = &mut driver => return result.map_err(|e|protocol_error("provider_mux_driver_failed",e.to_string(),true))?,
+                            ack = stream.acknowledge() => ack,
+                        };
+                        if let Err(error) = ack {
+                            if !shared.is_shutting_down() {
+                                crate::provider_diagnostics::emit("process.inbound_stream_dropped", serde_json::json!({
+                                    "pluginId": shared.plugin_id,
+                                    "pid": shared.process_id,
+                                    "stage": "acknowledge",
+                                    "errorCode": error.code,
+                                    "cause": crate::provider_diagnostics::transport_cause(&error.message),
+                                }));
+                            }
+                        }
                     },
                     ProviderWireMessage::Request(request)=>{
                         let (reply, response)=oneshot::channel();
@@ -149,7 +192,17 @@ async fn run_mux(
                             if let Ok(Ok(response))=tokio::time::timeout(lifetime,response).await { let _=stream.respond(ProviderWireMessage::Response(response)).await; }
                         });
                     },
-                    _=>return Err(protocol_error("unexpected_provider_message","Provider opened a response-only stream",false)),
+                    _=>{
+                        if !shared.is_shutting_down() {
+                            crate::provider_diagnostics::emit("process.inbound_stream_dropped", serde_json::json!({
+                                "pluginId": shared.plugin_id,
+                                "pid": shared.process_id,
+                                "stage": "unexpected_message",
+                                "errorCode": "unexpected_provider_message",
+                                "cause": "unexpected_message",
+                            }));
+                        }
+                    }
                 }
             }
         }

@@ -73,6 +73,30 @@ pub(crate) fn termination_cause(reason: Option<&str>) -> &'static str {
     }
 }
 
+/// Fixed cause taxonomy for transport errors so lifecycle logs distinguish
+/// backpressure, timeouts, and framing faults without copying free-form text.
+pub(crate) fn transport_cause(message: &str) -> &'static str {
+    match message {
+        s if s.contains("receive lane is full") => "receive_lane_full",
+        s if s.contains("receive lane admission timed out") => "receive_lane_timeout",
+        s if s.contains("receive budget admission timed out") => "receive_budget_timeout",
+        s if s.contains("incoming stream capacity exceeded") => "incoming_capacity_exceeded",
+        s if s.contains("event lifetime exceeded") || s.contains("event stream expired") => {
+            "event_stream_timeout"
+        }
+        s if s.contains("stream lifetime exceeded") => "stream_timeout",
+        s if s.contains("idle timeout") => "idle_timeout",
+        s if s.contains("exceeds receive limits") => "message_limit_exceeded",
+        s if s.contains("negotiated limit") => "frame_limit_exceeded",
+        s if s.contains("invalid message envelope") || s.contains("invalid message class") => {
+            "invalid_envelope"
+        }
+        s if s.contains("response-only stream") => "unexpected_message",
+        s if s.contains("closed") || s.contains("eof") || s.contains("EOF") => "connection_closed",
+        _ => "transport_error",
+    }
+}
+
 /// Records cancellation without treating it as a native turn interrupt.
 pub(crate) struct Operation {
     event: &'static str,
